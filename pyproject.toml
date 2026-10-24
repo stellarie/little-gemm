@@ -1,0 +1,18 @@
+[project]
+name = "little-gemm"
+version = "0.1.0"
+description = "CPU matrix kernels for little-infer: tests and benchmarks"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.4",
+    "numpy",
+    "psutil",
+    "pytest",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["tests"]

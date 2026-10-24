@@ -1,0 +1,254 @@
+"""ctypes binding for the little_gemm C library.
+
+Matrix convention for every kernel: Y[M,N] = X[M,K] @ W[N,K].T
+"""
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+from ctypes import c_double, c_float, c_int, c_int64, c_void_p
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+
+FMT_F32, FMT_Q8, FMT_T2 = 0, 1, 2
+Q8_BLOCK, T2_BLOCK, ACT_PAD = 32, 128, 128
+
+
+def _find_lib() -> Path:
+    env = os.environ.get("LITTLE_GEMM_LIB")
+    if env:
+        return Path(env)
+    name = "little_gemm.dll" if sys.platform == "win32" else "liblittle_gemm.so"
+    for cand in (ROOT / "build" / name, ROOT / "build" / "Release" / name):
+        if cand.exists():
+            return cand
+    raise FileNotFoundError(
+        "little_gemm library not built. Run: "
+        "cmake -S . -B build -G Ninja && cmake --build build"
+    )
+
+
+lib = ctypes.CDLL(str(_find_lib()))
+
+_P = c_void_p
+_sig = {
+    "little_abi_version": (c_int, []),
+    "little_max_threads": (c_int, []),
+    "little_f32_packed_floats": (c_int64, [c_int64, c_int64]),
+    "little_f32_pack": (None, [_P, c_int64, c_int64, _P]),
+    "little_f32_unpack": (None, [_P, c_int64, c_int64, _P]),
+    "little_f32_gemm": (c_int, [_P, c_int64, _P, c_int64, c_int64, _P, c_int]),
+    "little_f32_gemv": (c_int, [_P, _P, c_int64, c_int64, _P, c_int]),
+    "little_act_kp": (c_int64, [c_int64]),
+    "little_act_quantize": (None, [_P, c_int64, c_int64, _P, _P, _P, c_int]),
+    "little_q8_kp": (c_int64, [c_int64]),
+    "little_q8_quantize": (None, [_P, c_int64, c_int64, c_int, _P, _P]),
+    "little_q8_gemm": (c_int, [_P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_q8_gemv": (c_int, [_P, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_q8_gemm_q": (c_int, [_P, _P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_q8_gemm_deq": (c_int, [_P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_t2_kp": (c_int64, [c_int64]),
+    "little_t2_quantize": (None, [_P, c_int64, c_int64, _P, _P]),
+    "little_t2_pack": (None, [_P, c_int64, c_int64, _P]),
+    "little_t2_unpack": (None, [_P, c_int64, c_int64, _P]),
+    "little_t2_gemm": (c_int, [_P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_t2_gemv": (c_int, [_P, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_t2_gemm_q": (c_int, [_P, _P, _P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_t2_gemm_deq": (c_int, [_P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_matrix_bytes": (c_int64, [c_int, c_int64, c_int64]),
+    "little_scale_bytes": (c_int64, [c_int, c_int64, c_int64]),
+    "little_moe_grouped": (
+        c_int,
+        [c_int, _P, c_int64, c_int64, c_int64, c_int64, c_int64, _P, _P,
+         _P, _P, _P, _P, _P, _P, _P, c_int],
+    ),
+    "little_probe_fma_gflops": (c_double, [c_int, c_int64]),
+    "little_probe_i8dot_gops": (c_double, [c_int, c_int64]),
+    "little_probe_read_gbs": (c_double, [c_int, c_int64, c_int64]),
+    "little_probe_fork_join_s": (c_double, [c_int, c_int64]),
+    "little_noop": (None, [c_int64] * 7),
+}
+for _name, (_res, _args) in _sig.items():
+    _fn = getattr(lib, _name)
+    _fn.restype = _res
+    _fn.argtypes = _args
+
+assert lib.little_abi_version() == 1, "ABI mismatch between binding and library"
+
+
+def ptr(a) -> int | None:
+    """Raw address of a numpy array, or None."""
+    return None if a is None else a.ctypes.data
+
+
+def aligned_empty(shape, dtype, align: int = 64) -> np.ndarray:
+    """Uninitialised array whose data pointer is `align`-byte aligned."""
+    dtype = np.dtype(dtype)
+    shape = (shape,) if isinstance(shape, (int, np.integer)) else tuple(shape)
+    nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+    raw = np.empty(nbytes + align, dtype=np.uint8)
+    off = (-raw.ctypes.data) % align
+    return raw[off:off + nbytes].view(dtype).reshape(shape)
+
+
+def aligned_copy(a: np.ndarray, align: int = 64) -> np.ndarray:
+    out = aligned_empty(a.shape, a.dtype, align)
+    out[...] = a
+    return out
+
+
+def _f32c(a) -> np.ndarray:
+    a = np.asarray(a)
+    if a.dtype != np.float32:
+        raise TypeError(f"expected float32, got {a.dtype}")
+    return np.ascontiguousarray(a)
+
+
+def _check(rc: int, what: str) -> None:
+    if rc != 0:
+        raise RuntimeError(f"{what} failed with code {rc}")
+
+
+def round_up(x: int, m: int) -> int:
+    return (x + m - 1) // m * m
+
+
+# ---- f32 -------------------------------------------------------------------
+
+def f32_pack(w: np.ndarray) -> np.ndarray:
+    w = _f32c(w)
+    n, k = w.shape
+    out = aligned_empty(lib.little_f32_packed_floats(n, k), np.float32)
+    lib.little_f32_pack(ptr(w), n, k, ptr(out))
+    return out
+
+
+def f32_unpack(packed: np.ndarray, n: int, k: int) -> np.ndarray:
+    out = np.empty((n, k), dtype=np.float32)
+    lib.little_f32_unpack(ptr(packed), n, k, ptr(out))
+    return out
+
+
+def f32_gemm(x: np.ndarray, packed: np.ndarray, n: int, threads: int = 1) -> np.ndarray:
+    x = _f32c(x)
+    m, k = x.shape
+    y = np.empty((m, n), dtype=np.float32)
+    _check(lib.little_f32_gemm(ptr(x), m, ptr(packed), n, k, ptr(y), threads), "f32_gemm")
+    return y
+
+
+# ---- activation quantization ----------------------------------------------
+
+def act_quantize(x: np.ndarray, threads: int = 1):
+    x = _f32c(x)
+    m, k = x.shape
+    kp = lib.little_act_kp(k)
+    xq = np.empty((m, kp), dtype=np.int8)
+    xs = np.empty(m, dtype=np.float32)
+    bs = np.empty((m, kp // 128), dtype=np.int32)
+    lib.little_act_quantize(ptr(x), m, k, ptr(xq), ptr(xs), ptr(bs), threads)
+    return xq, xs, bs
+
+
+# ---- q8 --------------------------------------------------------------------
+
+def q8_quantize(w: np.ndarray, pow2_scale: bool = False):
+    w = _f32c(w)
+    n, k = w.shape
+    kp = lib.little_q8_kp(k)
+    wq = aligned_empty((n, kp), np.int8)
+    ws = aligned_empty((n, kp // Q8_BLOCK), np.uint16)
+    lib.little_q8_quantize(ptr(w), n, k, int(pow2_scale), ptr(wq), ptr(ws))
+    return wq, ws
+
+
+def q8_gemm(x, wq, ws, k: int, threads: int = 1, deq: bool = False) -> np.ndarray:
+    x = _f32c(x)
+    m = x.shape[0]
+    n = wq.shape[0]
+    y = np.empty((m, n), dtype=np.float32)
+    fn = lib.little_q8_gemm_deq if deq else lib.little_q8_gemm
+    _check(fn(ptr(x), m, ptr(wq), ptr(ws), n, k, ptr(y), threads), "q8_gemm")
+    return y
+
+
+# ---- t2 --------------------------------------------------------------------
+
+def t2_quantize(w: np.ndarray):
+    """Absmean ternary quantizer. Returns (tern int8 [N,K], scales uint16)."""
+    w = _f32c(w)
+    n, k = w.shape
+    nb = lib.little_t2_kp(k) // T2_BLOCK
+    tern = np.empty((n, k), dtype=np.int8)
+    ws = aligned_empty((n, nb), np.uint16)
+    lib.little_t2_quantize(ptr(w), n, k, ptr(tern), ptr(ws))
+    return tern, ws
+
+
+def t2_pack(tern: np.ndarray) -> np.ndarray:
+    tern = np.ascontiguousarray(tern, dtype=np.int8)
+    n, k = tern.shape
+    packed = aligned_empty((n, lib.little_t2_kp(k) // 4), np.uint8)
+    lib.little_t2_pack(ptr(tern), n, k, ptr(packed))
+    return packed
+
+
+def t2_unpack(packed: np.ndarray, k: int) -> np.ndarray:
+    n = packed.shape[0]
+    tern = np.empty((n, k), dtype=np.int8)
+    lib.little_t2_unpack(ptr(packed), n, k, ptr(tern))
+    return tern
+
+
+def t2_gemm(x, packed, ws, k: int, threads: int = 1, deq: bool = False) -> np.ndarray:
+    x = _f32c(x)
+    m = x.shape[0]
+    n = packed.shape[0]
+    y = np.empty((m, n), dtype=np.float32)
+    fn = lib.little_t2_gemm_deq if deq else lib.little_t2_gemm
+    _check(fn(ptr(x), m, ptr(packed), ptr(ws), n, k, ptr(y), threads), "t2_gemm")
+    return y
+
+
+# ---- moe_grouped -----------------------------------------------------------
+
+def moe_pack(fmt: int, w_gate: np.ndarray, w_up: np.ndarray, w_down: np.ndarray,
+             pow2_scale: bool = False) -> dict:
+    """Pack stacked expert weights. Shapes: gate/up [E,F,H], down [E,H,F]."""
+    out = {"fmt": fmt}
+    for name, w in (("g", w_gate), ("u", w_up), ("d", w_down)):
+        w = _f32c(w)
+        data, scales = [], []
+        for e in range(w.shape[0]):
+            if fmt == FMT_F32:
+                data.append(f32_pack(w[e]))
+            elif fmt == FMT_Q8:
+                q, s = q8_quantize(w[e], pow2_scale)
+                data.append(q.reshape(-1)); scales.append(s.reshape(-1))
+            else:
+                t, s = t2_quantize(w[e])
+                data.append(t2_pack(t).reshape(-1)); scales.append(s.reshape(-1))
+        out[name] = aligned_copy(np.stack(data))
+        out[name + "_s"] = aligned_copy(np.stack(scales)) if scales else None
+    return out
+
+
+def moe_grouped(packed: dict, x: np.ndarray, idx: np.ndarray,
+                gate_w: np.ndarray | None, f: int, threads: int = 1) -> np.ndarray:
+    x = _f32c(x)
+    t, h = x.shape
+    idx = np.ascontiguousarray(idx, dtype=np.int32)
+    topk = idx.shape[1]
+    e = packed["g"].shape[0]
+    gw = None if gate_w is None else _f32c(gate_w)
+    y = np.empty((t, h), dtype=np.float32)
+    rc = lib.little_moe_grouped(
+        packed["fmt"], ptr(x), t, h, f, e, topk, ptr(idx), ptr(gw),
+        ptr(packed["g"]), ptr(packed["g_s"]), ptr(packed["u"]), ptr(packed["u_s"]),
+        ptr(packed["d"]), ptr(packed["d_s"]), ptr(y), threads)
+    _check(rc, "moe_grouped")
+    return y
