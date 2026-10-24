@@ -21,17 +21,10 @@ add_library(little_gemm SHARED
   src/probe.c)
 
 target_include_directories(little_gemm PUBLIC include)
-target_compile_definitions(little_gemm PRIVATE LITTLE_GEMM_BUILD)
 # Zen 3 has AVX2, FMA and F16C. It has no AVX-512 and no AVX-VNNI.
 target_compile_options(little_gemm PRIVATE
   -O3 -mavx2 -mfma -mf16c -Wall -Wextra -Werror)
 target_link_libraries(little_gemm PRIVATE OpenMP::OpenMP_C)
-
-if(WIN32)
-  # Static runtime: the DLL loads from Python without the MinGW bin directory.
-  target_link_options(little_gemm PRIVATE -static)
-  set_target_properties(little_gemm PROPERTIES PREFIX "")
-endif()
 
 set_target_properties(little_gemm PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}

@@ -303,8 +303,7 @@ def limits_notes(sh: dict, rl: dict) -> str:
     deq512_t2 = sum(1 for s in shapes if w("t2_deq", s, 512) < w("t2", s, 512))
     hi = sum(1 for r in sh["rows"] if r["spread_pct"] > 25)
     return bullets([
-        f"The OpenMP fork-join of this MinGW build costs {rl['fork_join_us']['2']['median']:.0f} to {rl['fork_join_us']['16']['median']:.0f} us. "
-        "`OMP_WAIT_POLICY` had no effect (measured during development). A spinning thread pool is not built. Batch-1 scaling stays poor.",
+        f"The OpenMP fork-join of this build costs {rl['fork_join_us']['2']['median']:.0f} to {rl['fork_join_us']['16']['median']:.0f} us.",
         "Our kernels fall behind torch above one thread in three cases (section 5.4).",
         "Case 1: hot weights at M=1.",
         "Case 2: 4 or more threads at M=16.",

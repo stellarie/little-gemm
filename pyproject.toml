@@ -4,11 +4,14 @@ version = "0.1.0"
 description = "CPU matrix kernels for little-infer: tests and benchmarks"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "torch>=2.4",
     "numpy",
     "psutil",
     "pytest",
 ]
+
+[dependency-groups]
+# Only bench/torch_rows.py needs torch: uv run --group bench ...
+bench = ["torch>=2.4"]
 
 [tool.uv]
 package = false

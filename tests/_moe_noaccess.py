@@ -1,9 +1,9 @@
 """Child process for the no-touch test. Prints OK if moe_grouped at batch 1
-reads only the selected experts. Any read of a PAGE_NOACCESS page kills the
-process with an access violation."""
+reads only the selected experts. Any read of a PROT_NONE page kills the
+process with SIGSEGV."""
 import ctypes
+import mmap
 import sys
-from ctypes import wintypes
 from pathlib import Path
 
 import numpy as np
@@ -11,14 +11,19 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 import little_gemm as ig  # noqa: E402
 
-PAGE = 4096
-MEM_COMMIT_RESERVE = 0x3000
-PAGE_READWRITE, PAGE_NOACCESS = 0x04, 0x01
-k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-k32.VirtualAlloc.restype = ctypes.c_void_p
-k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
-k32.VirtualProtect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD,
-                               ctypes.POINTER(wintypes.DWORD)]
+PAGE = mmap.PAGESIZE
+PROT_NONE, PROT_READ_WRITE = 0, mmap.PROT_READ | mmap.PROT_WRITE
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+libc.mprotect.restype = ctypes.c_int
+
+_maps: list[mmap.mmap] = []
+_protected: list[tuple[int, int]] = []
+
+
+def _protect(addr: int, size: int, prot: int) -> None:
+    if libc.mprotect(addr, size, prot) != 0:
+        raise OSError(ctypes.get_errno(), "mprotect failed")
 
 
 def paged_copy(arr: np.ndarray, selected: set[int]) -> np.ndarray:
@@ -28,16 +33,22 @@ def paged_copy(arr: np.ndarray, selected: set[int]) -> np.ndarray:
     e = arr.shape[0]
     per = arr[0].nbytes
     assert per % PAGE == 0, per
-    base = k32.VirtualAlloc(None, arr.nbytes, MEM_COMMIT_RESERVE, PAGE_READWRITE)
-    assert base
-    buf = (ctypes.c_char * arr.nbytes).from_address(base)
-    out = np.frombuffer(buf, dtype=arr.dtype).reshape(arr.shape)
+    m = mmap.mmap(-1, arr.nbytes)
+    _maps.append(m)
+    out = np.frombuffer(m, dtype=arr.dtype).reshape(arr.shape)
     out[...] = arr
-    old = wintypes.DWORD()
+    base = ctypes.addressof(ctypes.c_char.from_buffer(m))
     for i in range(e):
         if i not in selected:
-            assert k32.VirtualProtect(base + i * per, per, PAGE_NOACCESS, ctypes.byref(old))
+            _protect(base + i * per, per, PROT_NONE)
+            _protected.append((base + i * per, per))
     return out
+
+
+def restore_all() -> None:
+    for addr, size in _protected:
+        _protect(addr, size, PROT_READ_WRITE)
+    _protected.clear()
 
 
 def main(fmt: int) -> None:
@@ -62,4 +73,7 @@ def main(fmt: int) -> None:
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]))
+    try:
+        main(int(sys.argv[1]))
+    finally:
+        restore_all()
