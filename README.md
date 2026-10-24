@@ -10,12 +10,18 @@ Weight formats:
 
 ## Build
 
-Requires CMake, Ninja, a C compiler with AVX2 and OpenMP, and `uv`.
+Requires Linux on x86-64 with AVX2, FMA and F16C, CMake, GCC 12 or newer with OpenMP 5.1 (`omp masked`), and `uv`.
+The default CMake generator is enough.
 
 ```sh
-cmake -S . -B build -G Ninja
-cmake --build build
+cmake -S . -B build
+cmake --build build -j
 uv run pytest tests -q
 ```
 
-The Python package `little_gemm` loads `build/little_gemm.dll` through ctypes.
+The Python package `little_gemm` loads `build/liblittle_gemm.so` through ctypes.
+Set `LITTLE_GEMM_LIB` to load another path.
+Before it loads the library, the package reads the `flags` line of `/proc/cpuinfo`.
+It raises `ImportError` and names each missing flag of `avx2`, `fma` and `f16c`.
+
+The torch comparison in `bench/torch_rows.py` needs the `bench` group: `uv run --group bench python bench/torch_rows.py`.

@@ -158,10 +158,9 @@ def test_batch_one_ignores_unselected_experts(rng, fmt):
     np.testing.assert_array_equal(ig.moe_grouped(packed, x, idx, None, f), clean)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="uses VirtualProtect")
 @pytest.mark.parametrize("fmt", FMTS)
 def test_batch_one_never_touches_unselected_expert_memory(fmt):
-    # Unselected experts sit on PAGE_NOACCESS pages. A read would crash the
+    # Unselected experts sit on PROT_NONE pages. A read would crash the
     # child process, so the check runs in a subprocess.
     script = Path(__file__).with_name("_moe_noaccess.py")
     r = subprocess.run([sys.executable, str(script), str(fmt)], capture_output=True, text=True)

@@ -1,25 +1,11 @@
 #include "common.h"
 
-#ifdef _WIN32
-#  define WIN32_LEAN_AND_MEAN
-#  include <windows.h>
-#else
-#  include <time.h>
-#endif
+#include <time.h>
 
-/* omp_get_wtime ticks at 15.6 ms on Windows, too coarse for a 5 ms probe. */
 static double now_s(void) {
-#ifdef _WIN32
-    static LARGE_INTEGER freq;
-    LARGE_INTEGER c;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&c);
-    return (double)c.QuadPart / (double)freq.QuadPart;
-#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
-#endif
 }
 
 /*
@@ -80,12 +66,12 @@ double little_probe_fma_gflops(int threads, int64_t iters) {
 #endif
         g_sink_f = fma_loop(1000);
 #pragma omp barrier
-#pragma omp master
+#pragma omp masked
         t0 = now_s();
 #pragma omp barrier
         g_sink_f = fma_loop(iters);
 #pragma omp barrier
-#pragma omp master
+#pragma omp masked
         t1 = now_s();
     }
     const double flops = (double)FMA_CHAINS * 8.0 * 2.0 * (double)iters * actual;
@@ -104,12 +90,12 @@ double little_probe_i8dot_gops(int threads, int64_t iters) {
 #endif
         g_sink_i = i8dot_loop(1000);
 #pragma omp barrier
-#pragma omp master
+#pragma omp masked
         t0 = now_s();
 #pragma omp barrier
         g_sink_i = i8dot_loop(iters);
 #pragma omp barrier
-#pragma omp master
+#pragma omp masked
         t1 = now_s();
     }
     /* One maddubs covers 32 multiply-adds, which is 64 operations. */
@@ -154,7 +140,7 @@ double little_probe_read_gbs(int threads, int64_t total_bytes, int64_t passes) {
         memset(mine, 1, per);
         uint32_t s = read_slice(mine, per);
 #pragma omp barrier
-#pragma omp master
+#pragma omp masked
         t0 = now_s();
 #pragma omp barrier
         for (int64_t p = 0; p < passes; p++) {
@@ -162,7 +148,7 @@ double little_probe_read_gbs(int threads, int64_t total_bytes, int64_t passes) {
             s += read_slice(mine, per);
         }
 #pragma omp barrier
-#pragma omp master
+#pragma omp masked
         t1 = now_s();
         g_sink_i = (int32_t)s;
     }

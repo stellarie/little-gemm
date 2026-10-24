@@ -39,7 +39,7 @@ def conditions(sh: dict, rl: dict) -> str:
     m = sh["machine"]
     lines = [
         f"- Platform: {m['platform']}, {m['logical_cpus']} logical CPUs, {m['physical_cores']} physical cores.",
-        f"- CPU clock for CPU-seconds: {m['cpu_clock']} at {m['cpu_clock_rate_ghz']} GHz reference rate.",
+        f"- CPU clock for CPU-seconds: {m['cpu_clock']}.",
         f"- Python {m['python']}, numpy {m['numpy']}, torch {sh['torch']['torch'] if sh.get('torch') else 'not run'}.",
         f"- ctypes call overhead removed from our kernels: {sh['binding_overhead_us']:.2f} us per call.",
         "- Load from psutil, all cores, total percent:",

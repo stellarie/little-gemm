@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import sys
 from ctypes import c_double, c_float, c_int, c_int64, c_void_p
 from pathlib import Path
 
@@ -18,20 +17,53 @@ FMT_F32, FMT_Q8, FMT_T2 = 0, 1, 2
 Q8_BLOCK, T2_BLOCK, ACT_PAD = 32, 128, 128
 
 
+CPUINFO = Path("/proc/cpuinfo")
+REQUIRED_CPU_FLAGS = ("avx2", "fma", "f16c")
+
+
+def missing_cpu_flags(cpuinfo: str | os.PathLike = CPUINFO) -> list[str]:
+    """Return the required CPU flags absent from the first `flags` line.
+
+    Returns an empty list when the file cannot be read, so a sandbox
+    without /proc still loads the library.
+    """
+    try:
+        with open(cpuinfo, encoding="ascii", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    flags: set[str] = set()
+    for line in lines:
+        key, sep, value = line.partition(":")
+        if sep and key.strip() == "flags":
+            flags = set(value.split())
+            break
+    return [flag for flag in REQUIRED_CPU_FLAGS if flag not in flags]
+
+
+def check_cpu_flags(cpuinfo: str | os.PathLike = CPUINFO) -> None:
+    """Raise ImportError that names each missing CPU flag."""
+    missing = missing_cpu_flags(cpuinfo)
+    if missing:
+        raise ImportError(
+            f"little_gemm needs CPU flags that this CPU lacks: {', '.join(missing)}"
+        )
+
+
 def _find_lib() -> Path:
     env = os.environ.get("LITTLE_GEMM_LIB")
     if env:
         return Path(env)
-    name = "little_gemm.dll" if sys.platform == "win32" else "liblittle_gemm.so"
-    for cand in (ROOT / "build" / name, ROOT / "build" / "Release" / name):
-        if cand.exists():
-            return cand
+    cand = ROOT / "build" / "liblittle_gemm.so"
+    if cand.exists():
+        return cand
     raise FileNotFoundError(
         "little_gemm library not built. Run: "
-        "cmake -S . -B build -G Ninja && cmake --build build"
+        "cmake -S . -B build && cmake --build build"
     )
 
 
+check_cpu_flags()
 lib = ctypes.CDLL(str(_find_lib()))
 
 _P = c_void_p

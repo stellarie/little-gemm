@@ -1,7 +1,6 @@
 """Shared timing, CPU-time, and machine-state helpers for the benchmarks."""
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import platform
@@ -30,40 +29,14 @@ L3_BYTES = 16 * 1024 * 1024
 class CpuClock:
     """Process CPU seconds summed over all threads, including spin-waiting.
 
-    Windows GetProcessTimes ticks at 15.6 ms, too coarse for 20 us kernels.
-    QueryProcessCycleTime counts cycles of all threads. Cycles are turned into
-    seconds with a rate calibrated on a single busy thread at start-up.
+    CLOCK_PROCESS_CPUTIME_ID has nanosecond resolution on Linux, fine for
+    20 us kernels.
     """
 
-    def __init__(self) -> None:
-        self.kind = "process_time"
-        self._rate = 1.0
-        if sys.platform == "win32":
-            from ctypes import wintypes
-
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.GetCurrentProcess.restype = wintypes.HANDLE
-            k32.QueryProcessCycleTime.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_ulonglong)]
-            self._k32, self._h = k32, k32.GetCurrentProcess()
-            self._v = ctypes.c_ulonglong()
-            self.kind = "QueryProcessCycleTime"
-            c0, w0 = self._cycles(), time.perf_counter()
-            while time.perf_counter() - w0 < 0.4:
-                pass
-            self._rate = (self._cycles() - c0) / (time.perf_counter() - w0)
-
-    def _cycles(self) -> int:
-        self._k32.QueryProcessCycleTime(self._h, ctypes.byref(self._v))
-        return self._v.value
+    kind = "CLOCK_PROCESS_CPUTIME_ID"
 
     def now(self) -> float:
-        if self.kind == "process_time":
-            return time.process_time()
-        return self._cycles() / self._rate
-
-    @property
-    def rate_ghz(self) -> float:
-        return self._rate / 1e9
+        return time.process_time()
 
 
 _CLOCK: CpuClock | None = None
@@ -109,7 +82,6 @@ def machine_info() -> dict:
         "logical_cpus": psutil.cpu_count(logical=True),
         "physical_cores": psutil.cpu_count(logical=False),
         "cpu_clock": clock().kind,
-        "cpu_clock_rate_ghz": round(clock().rate_ghz, 3),
         "python": sys.version.split()[0],
         "numpy": np.__version__,
         "lib_threads_max": ig.lib.little_max_threads(),
