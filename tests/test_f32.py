@@ -24,6 +24,41 @@ def test_pack_matches_numpy_and_roundtrips(rng):
         np.testing.assert_array_equal(ref.f32_unpack_ref(packed, n, k), w)
 
 
+PACK_SHAPES = [(1, 1), (7, 3), (8, 8), (15, 9), (16, 16), (17, 33), (40, 65),
+               (683, 256), (256, 683), (2044, 37)]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_pack_variants_match_the_reference_layout(rng, threads):
+    """Catches a wrong lane or a dropped tail in the 8x8 transpose and the slice copy."""
+    for n, k in PACK_SHAPES:
+        w = rng.standard_normal((n, k), dtype=np.float32)
+        np.testing.assert_array_equal(ig.f32_pack(w, threads), ref.f32_pack_ref(w))
+        np.testing.assert_array_equal(
+            ig.f32_pack_t(w, threads), ref.f32_pack_ref(np.ascontiguousarray(w.T)))
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_transpose_matches_numpy(rng, threads):
+    for r, c in PACK_SHAPES + [(9, 1), (1, 9), (64, 64)]:
+        a = rng.standard_normal((r, c), dtype=np.float32)
+        out = ig.f32_transpose(a, threads)
+        assert out.flags.c_contiguous and out.shape == (c, r)
+        np.testing.assert_array_equal(out, a.T)
+
+
+def test_backward_operands_give_the_linear_gradients(rng):
+    """dX and dW built from pack_t and transpose match numpy, the training use."""
+    m, n, k = 150, 70, 41
+    x = rng.standard_normal((m, k), dtype=np.float32)
+    w = rng.standard_normal((n, k), dtype=np.float32)
+    dy = rng.standard_normal((m, n), dtype=np.float32)
+    dx = ig.f32_gemm(dy, ig.f32_pack_t(w), k, 2)
+    dw = ig.f32_gemm(ig.f32_transpose(dy, 2), ig.f32_pack_t(x), k, 2)
+    assert_close(dx, dy @ w, rtol=2e-4, atol_frac=2e-4)
+    assert_close(dw, dy.T @ x, rtol=2e-4, atol_frac=2e-4)
+
+
 @pytest.mark.parametrize("m,n,k", SHAPES)
 @pytest.mark.parametrize("threads", [1, 3])
 def test_gemm_matches_numpy(rng, m, n, k, threads):

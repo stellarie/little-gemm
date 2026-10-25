@@ -42,6 +42,15 @@ LITTLE_API int little_max_threads(void);
 /* Packed layout: [ceil(N/16)][K][16] floats. Columns past N are zero. */
 LITTLE_API int64_t little_f32_packed_floats(int64_t n, int64_t k);
 LITTLE_API void little_f32_pack(const float *w, int64_t n, int64_t k, float *out);
+/* Same bytes as little_f32_pack, panels split across threads. */
+LITTLE_API void little_f32_pack_mt(const float *w, int64_t n, int64_t k, float *out,
+                                   int threads);
+/* Packs the transpose of w[k][n] as an N x K matrix, without a transposed copy. */
+LITTLE_API void little_f32_pack_t(const float *w, int64_t k, int64_t n, float *out,
+                                  int threads);
+/* dst[cols][rows] = src[rows][cols]. */
+LITTLE_API void little_f32_transpose(const float *src, int64_t rows, int64_t cols,
+                                     float *dst, int threads);
 LITTLE_API void little_f32_unpack(const float *packed, int64_t n, int64_t k, float *w);
 LITTLE_API int little_f32_gemm(const float *x, int64_t m, const float *wp,
                                int64_t n, int64_t k, float *y, int threads);
