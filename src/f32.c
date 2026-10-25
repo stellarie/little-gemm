@@ -11,19 +11,98 @@ int64_t little_f32_packed_floats(int64_t n, int64_t k) {
     return ceil_div_i64(n, F32_NR) * F32_NR * k;
 }
 
+/* 8x8 transpose of row vectors, in place. */
+INLINE void f32_tr8(__m256 r[8]) {
+    __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]), t1 = _mm256_unpackhi_ps(r[0], r[1]);
+    __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]), t3 = _mm256_unpackhi_ps(r[2], r[3]);
+    __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]), t5 = _mm256_unpackhi_ps(r[4], r[5]);
+    __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]), t7 = _mm256_unpackhi_ps(r[6], r[7]);
+    __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+    __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+    __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+    __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+    r[0] = _mm256_permute2f128_ps(s0, s4, 0x20);
+    r[1] = _mm256_permute2f128_ps(s1, s5, 0x20);
+    r[2] = _mm256_permute2f128_ps(s2, s6, 0x20);
+    r[3] = _mm256_permute2f128_ps(s3, s7, 0x20);
+    r[4] = _mm256_permute2f128_ps(s0, s4, 0x31);
+    r[5] = _mm256_permute2f128_ps(s1, s5, 0x31);
+    r[6] = _mm256_permute2f128_ps(s2, s6, 0x31);
+    r[7] = _mm256_permute2f128_ps(s3, s7, 0x31);
+}
+
+/* dst[c * ldd + r] = src[r * lds + c] for an 8x8 block. */
+INLINE void f32_tr8_block(const float *src, int64_t lds, float *dst, int64_t ldd) {
+    __m256 r[8];
+    for (int i = 0; i < 8; i++) r[i] = _mm256_loadu_ps(src + i * lds);
+    f32_tr8(r);
+    for (int i = 0; i < 8; i++) _mm256_storeu_ps(dst + i * ldd, r[i]);
+}
+
+static void f32_pack_panel(const float *w, int64_t n, int64_t k, int64_t p, float *dst) {
+    for (int g = 0; g < 2; g++) {
+        const int64_t r0 = p * F32_NR + g * 8;
+        int64_t kk = 0;
+        if (r0 + 8 <= n)
+            for (; kk + 8 <= k; kk += 8)
+                f32_tr8_block(w + r0 * k + kk, k, dst + kk * F32_NR + g * 8, F32_NR);
+        for (; kk < k; kk++)
+            for (int64_t j = 0; j < 8; j++)
+                dst[kk * F32_NR + g * 8 + j] = r0 + j < n ? w[(r0 + j) * k + kk] : 0.0f;
+    }
+}
+
 void little_f32_pack(const float *w, int64_t n, int64_t k, float *out) {
-    int64_t np = ceil_div_i64(n, F32_NR);
+    little_f32_pack_mt(w, n, k, out, 1);
+}
+
+void little_f32_pack_mt(const float *w, int64_t n, int64_t k, float *out, int threads) {
+    const int64_t np = ceil_div_i64(n, F32_NR);
+    const int nt = threads > (int)np ? (int)np : clamp_threads(threads);
+#pragma omp parallel for num_threads(nt) schedule(static) if (nt > 1)
+    for (int64_t p = 0; p < np; p++) f32_pack_panel(w, n, k, p, out + p * F32_NR * k);
+}
+
+/* Packs w.T. The source is [k][n], so each panel row is a contiguous slice. */
+void little_f32_pack_t(const float *w, int64_t k, int64_t n, float *out, int threads) {
+    const int64_t np = ceil_div_i64(n, F32_NR);
+    const int nt = threads > (int)np ? (int)np : clamp_threads(threads);
+#pragma omp parallel for num_threads(nt) schedule(static) if (nt > 1)
     for (int64_t p = 0; p < np; p++) {
         float *dst = out + p * F32_NR * k;
-        for (int64_t j = 0; j < F32_NR; j++) {
-            int64_t row = p * F32_NR + j;
-            if (row < n) {
-                const float *src = w + row * k;
-                for (int64_t kk = 0; kk < k; kk++) dst[kk * F32_NR + j] = src[kk];
+        const int64_t c0 = p * F32_NR;
+        const int64_t nc = min_i64(F32_NR, n - c0);
+        for (int64_t kk = 0; kk < k; kk++) {
+            const float *src = w + kk * n + c0;
+            float *d = dst + kk * F32_NR;
+            if (nc == F32_NR) {
+                _mm256_storeu_ps(d, _mm256_loadu_ps(src));
+                _mm256_storeu_ps(d + 8, _mm256_loadu_ps(src + 8));
             } else {
-                for (int64_t kk = 0; kk < k; kk++) dst[kk * F32_NR + j] = 0.0f;
+                for (int64_t j = 0; j < F32_NR; j++) d[j] = j < nc ? src[j] : 0.0f;
             }
         }
+    }
+}
+
+void little_f32_transpose(const float *src, int64_t rows, int64_t cols, float *dst,
+                          int threads) {
+    const int64_t nrb = ceil_div_i64(rows, 8);
+    const int nt = threads > (int)nrb ? (int)nrb : clamp_threads(threads);
+#pragma omp parallel for num_threads(nt) schedule(static) if (nt > 1)
+    for (int64_t rb = 0; rb < nrb; rb++) {
+        const int64_t r0 = rb * 8;
+        const int64_t r1 = min_i64(rows, r0 + 8);
+        int64_t c = 0;
+        if (r1 - r0 == 8)
+            for (; c + 8 <= cols; c += 8)
+                f32_tr8_block(src + r0 * cols + c, cols, dst + c * rows + r0, rows);
+        for (; c < cols; c++)
+            for (int64_t r = r0; r < r1; r++) dst[c * rows + r] = src[r * cols + c];
     }
 }
 
@@ -38,6 +117,7 @@ void little_f32_unpack(const float *packed, int64_t n, int64_t k, float *w) {
 INLINE void f32_ukr(int mr, const float *a, int64_t lda, const float *bp,
                     int64_t kc, float *c, int64_t ldc, int accum, int ncols) {
     __m256 acc0[F32_MR], acc1[F32_MR];
+#pragma GCC unroll 6
     for (int i = 0; i < F32_MR; i++) {
         acc0[i] = _mm256_setzero_ps();
         acc1[i] = _mm256_setzero_ps();
@@ -45,12 +125,16 @@ INLINE void f32_ukr(int mr, const float *a, int64_t lda, const float *bp,
     for (int64_t k = 0; k < kc; k++) {
         __m256 b0 = _mm256_loadu_ps(bp + k * F32_NR);
         __m256 b1 = _mm256_loadu_ps(bp + k * F32_NR + 8);
+#pragma GCC unroll 6
         for (int i = 0; i < mr; i++) {
             __m256 av = _mm256_broadcast_ss(a + i * lda + k);
             acc0[i] = _mm256_fmadd_ps(av, b0, acc0[i]);
             acc1[i] = _mm256_fmadd_ps(av, b1, acc1[i]);
         }
     }
+    /* Unrolled so the accumulators stay in registers. A runtime index in the
+     * epilogue made GCC spill all twelve to the stack on every K step. */
+#pragma GCC unroll 6
     for (int i = 0; i < mr; i++) {
         float *cp = c + i * ldc;
         if (ncols == F32_NR) {
@@ -123,21 +207,25 @@ void little_range_f32(const wmat *w, const act_view *a, int64_t m0, int64_t m1,
                       int64_t n0, int64_t n1, float *y, int64_t ldy) {
     const float *wp = (const float *)w->d;
     const int64_t k = w->k;
-    for (int64_t p = n0 / F32_NR; p * F32_NR < n1; p++) {
-        int ncols = (int)min_i64(F32_NR, n1 - p * F32_NR);
-        const float *bp = wp + p * F32_NR * k;
-        float *yp = y + (p * F32_NR - n0);
-        if (m1 - m0 == 1) {
-            f32_gemv_panel(a->xf + m0 * a->ld, bp, k, yp, ncols);
-            continue;
+    if (m1 - m0 == 1) {
+        for (int64_t p = n0 / F32_NR; p * F32_NR < n1; p++) {
+            int ncols = (int)min_i64(F32_NR, n1 - p * F32_NR);
+            f32_gemv_panel(a->xf + m0 * a->ld, wp + p * F32_NR * k, k,
+                           y + (p * F32_NR - n0), ncols);
         }
-        for (int64_t kc0 = 0; kc0 < k; kc0 += F32_KC) {
-            int64_t kc = min_i64(F32_KC, k - kc0);
+        return;
+    }
+    /* K chunk outermost: one A block stays in L2 while every panel reads it. */
+    for (int64_t kc0 = 0; kc0 < k; kc0 += F32_KC) {
+        int64_t kc = min_i64(F32_KC, k - kc0);
+        for (int64_t p = n0 / F32_NR; p * F32_NR < n1; p++) {
+            int ncols = (int)min_i64(F32_NR, n1 - p * F32_NR);
+            const float *bp = wp + p * F32_NR * k + kc0 * F32_NR;
+            float *yp = y + (p * F32_NR - n0);
             for (int64_t m = m0; m < m1; m += F32_MR) {
                 int mr = (int)min_i64(F32_MR, m1 - m);
-                f32_ukr_dispatch(mr, a->xf + m * a->ld + kc0, a->ld,
-                                 bp + kc0 * F32_NR, kc, yp + (m - m0) * ldy,
-                                 ldy, kc0 > 0, ncols);
+                f32_ukr_dispatch(mr, a->xf + m * a->ld + kc0, a->ld, bp, kc,
+                                 yp + (m - m0) * ldy, ldy, kc0 > 0, ncols);
             }
         }
     }
@@ -171,14 +259,18 @@ int little_f32_gemm(const float *x, int64_t m, const float *wp, int64_t n,
         return 0;
     }
     const int64_t nmb = ceil_div_i64(m, F32_MB);
+    /* A panel group shares one A block through L2. Keep about 4 items per thread. */
+    int64_t ng = min_i64(np, ceil_div_i64(4 * nt, nmb));
+    const int64_t gp = ceil_div_i64(np, ng);
+    ng = ceil_div_i64(np, gp);
 #pragma omp parallel for collapse(2) num_threads(nt) schedule(dynamic, 1)
-    for (int64_t p = 0; p < np; p++) {
+    for (int64_t g = 0; g < ng; g++) {
         for (int64_t mb = 0; mb < nmb; mb++) {
             int64_t m0 = mb * F32_MB;
             int64_t m1 = min_i64(m, m0 + F32_MB);
-            int64_t n0 = p * F32_NR;
-            little_range_f32(&w, &a, m0, m1, n0, min_i64(n, n0 + F32_NR),
-                             y + m0 * n + n0, n);
+            int64_t n0 = g * gp * F32_NR;
+            int64_t n1 = min_i64(n, n0 + gp * F32_NR);
+            little_range_f32(&w, &a, m0, m1, n0, n1, y + m0 * n + n0, n);
         }
     }
     return 0;

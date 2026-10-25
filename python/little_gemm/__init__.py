@@ -72,6 +72,9 @@ _sig = {
     "little_max_threads": (c_int, []),
     "little_f32_packed_floats": (c_int64, [c_int64, c_int64]),
     "little_f32_pack": (None, [_P, c_int64, c_int64, _P]),
+    "little_f32_pack_mt": (None, [_P, c_int64, c_int64, _P, c_int]),
+    "little_f32_pack_t": (None, [_P, c_int64, c_int64, _P, c_int]),
+    "little_f32_transpose": (None, [_P, c_int64, c_int64, _P, c_int]),
     "little_f32_unpack": (None, [_P, c_int64, c_int64, _P]),
     "little_f32_gemm": (c_int, [_P, c_int64, _P, c_int64, c_int64, _P, c_int]),
     "little_f32_gemv": (c_int, [_P, _P, c_int64, c_int64, _P, c_int]),
@@ -151,11 +154,29 @@ def round_up(x: int, m: int) -> int:
 
 # ---- f32 -------------------------------------------------------------------
 
-def f32_pack(w: np.ndarray) -> np.ndarray:
+def f32_pack(w: np.ndarray, threads: int = 1) -> np.ndarray:
     w = _f32c(w)
     n, k = w.shape
     out = aligned_empty(lib.little_f32_packed_floats(n, k), np.float32)
-    lib.little_f32_pack(ptr(w), n, k, ptr(out))
+    lib.little_f32_pack_mt(ptr(w), n, k, ptr(out), threads)
+    return out
+
+
+def f32_pack_t(w: np.ndarray, threads: int = 1) -> np.ndarray:
+    """Pack ``w.T`` for ``f32_gemm`` without materialising the transpose."""
+    w = _f32c(w)
+    k, n = w.shape
+    out = aligned_empty(lib.little_f32_packed_floats(n, k), np.float32)
+    lib.little_f32_pack_t(ptr(w), k, n, ptr(out), threads)
+    return out
+
+
+def f32_transpose(a: np.ndarray, threads: int = 1) -> np.ndarray:
+    """``a.T`` as a C-contiguous array."""
+    a = _f32c(a)
+    rows, cols = a.shape
+    out = np.empty((cols, rows), dtype=np.float32)
+    lib.little_f32_transpose(ptr(a), rows, cols, ptr(out), threads)
     return out
 
 
