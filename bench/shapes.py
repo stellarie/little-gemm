@@ -1,9 +1,11 @@
-"""Kernel benchmark at littlest and little-mini shapes.
+"""Kernel benchmark at nano, little-mini, and littlest shapes.
 
 For every kernel, shape, token count M (1, 16, 512), and thread count
 (1, 2, 4, 8, 16) this measures:
   time, GFLOP/s, GB/s, percent of the measured roofline, and CPU-seconds
-  per 1,000 tokens. Torch CPU fp32 runs the same cases in a second process.
+  per 1,000 tokens. The littlest cases also run M=2048 and the two backward
+  products of training. Torch CPU fp32 and OpenBLAS fp32 run the same cases,
+  each in its own process.
 
 Each cell is 5 repeats. The median is reported with the min-max spread.
 Other workers share this CPU, so the load at bench time is recorded.
@@ -13,7 +15,8 @@ intensity * bandwidth). The compute peak is the FMA peak for fp32 kernels and
 the int8 dot peak for q8 and t2. The bandwidth level (L2, L3, DRAM) follows
 from the bytes that are resident between calls. See RESULTS.md.
 
-Usage: uv run --project gemm python gemm/bench/shapes.py [--quick] [--no-torch]
+Usage: uv run --project gemm --group bench python gemm/bench/shapes.py [--quick]
+       [--no-torch] [--no-openblas]
 """
 from __future__ import annotations
 
@@ -67,13 +70,13 @@ def run_dense(d: C.Dense, args, rows: list, overhead_s: float) -> None:
     rng = np.random.default_rng(C.SEED + C.DENSE.index(d))
     w = (rng.standard_normal((d.n, d.k), dtype=np.float32) / np.sqrt(d.k)).astype(np.float32)
     base = dense_arrays(w)
-    for m in C.M_LIST:
+    for m in C.ms_of(d):
         if args.quick and m == 16:
             continue
         x = aligned_x(rng, m, d.k)
         y = ig.aligned_empty((m, d.n), np.float32)
         for regime in (("hot", "model") if m == 1 else ("hot",)):
-            for kernel in C.OUR_DENSE_KERNELS:
+            for kernel in C.kernels_of(d):
                 if kernel.endswith("_deq") and m == 1:
                     continue
                 if regime == "model":
@@ -172,19 +175,24 @@ def print_main_table(rows: list[dict]) -> None:
     groups = group_rows(rows)
     torch_by = {(s, m, rg, t): r for (k, s, m, rg), rs in groups.items()
                 if k in ("torch_f32", "moe_torch_f32") for r in rs for t in [r["threads"]]}
+    blas_by = {(s, m, rg, t): r for (k, s, m, rg), rs in groups.items()
+               if k == "openblas_f32" for r in rs for t in [r["threads"]]}
     hdr = (f"{'kernel':13s} {'shape':20s} {'N x K':>10s} {'M':>4s} {'reg':>5s} {'T*':>3s} "
            f"{'time us':>9s} {'spread%':>7s} {'GFLOP/s':>8s} {'GB/s':>7s} {'%roof':>6s} {'bound':>7s} "
-           f"{'lvl':>4s} {'cpu-s/1k':>9s} {'vs torch':>8s}")
+           f"{'lvl':>4s} {'cpu-s/1k':>9s} {'vs torch':>8s} {'vs blas':>8s}")
     print(hdr)
     print("-" * len(hdr))
     for (kernel, shape, m, regime), rs in sorted(groups.items(), key=lambda kv: (kv[0][1], kv[0][2], kv[0][3], kv[0][0])):
         b = best_by(rs, "cpu_s_per_1k_tok")
         tk = torch_by.get((shape, m, regime, b["threads"]))
-        vs = f"{tk['wall_us'] / b['wall_us']:7.2f}x" if tk and kernel not in ("torch_f32", "moe_torch_f32") else "       -"
+        bl = blas_by.get((shape, m, regime, b["threads"]))
+        ours = kernel not in ("torch_f32", "moe_torch_f32", "openblas_f32")
+        vs = f"{tk['wall_us'] / b['wall_us']:7.2f}x" if tk and ours else "       -"
+        vb = f"{bl['wall_us'] / b['wall_us']:7.2f}x" if bl and ours else "       -"
         nk = f"{b['n']}x{b['k']}" if b["n"] else "-"
         print(f"{kernel:13s} {shape:20s} {nk:>10s} {m:>4d} {regime:>5s} {b['threads']:>3d} "
               f"{b['wall_us']:9.1f} {b['spread_pct']:7.1f} {b['gflops']:8.1f} {b['gbs']:7.1f} "
-              f"{b['pct_roof']:6.1f} {b['bound']:>7s} {b['level']:>4s} {b['cpu_s_per_1k_tok']:9.4f} {vs:>8s}")
+              f"{b['pct_roof']:6.1f} {b['bound']:>7s} {b['level']:>4s} {b['cpu_s_per_1k_tok']:9.4f} {vs:>8s} {vb:>8s}")
 
 
 def print_scaling_table(rows: list[dict]) -> None:
@@ -295,6 +303,7 @@ def main() -> None:
     ap.add_argument("--threads", type=int, nargs="*", default=list(THREADS))
     ap.add_argument("--only", default="", help="substring filter on shape names")
     ap.add_argument("--no-torch", action="store_true")
+    ap.add_argument("--no-openblas", action="store_true")
     ap.add_argument("--refresh-roofline", action="store_true")
     ap.add_argument("--wait-quiet", type=float, default=60.0,
                     help="wait up to SEC seconds for total CPU load under 20 percent (0 = do not wait)")
@@ -311,7 +320,7 @@ def main() -> None:
     if args.refresh_roofline or not rl_path.exists():
         import roofline
         print("measuring roofline first ...")
-        rl = roofline.run(5, args.quick)
+        rl = roofline.run(5, args.quick, args.threads)
         rl["machine"] = info
         save_json(rl_path, rl)
     roofline_data = load_json(rl_path)
@@ -352,6 +361,21 @@ def main() -> None:
         rows.extend(tj["rows"])
         loads.append(system_state("after torch"))
 
+    openblas_info = None
+    if not args.no_openblas:
+        tmp = RESULTS_DIR / "openblas_rows.json"
+        cmd = [sys.executable, str(Path(__file__).with_name("openblas_rows.py")), "--out", str(tmp),
+               "--repeats", str(args.repeats), "--min-time", str(args.min_time),
+               "--threads", *map(str, args.threads), "--only", args.only]
+        if args.quick:
+            cmd.append("--quick")
+        print("running OpenBLAS baseline in a subprocess ...")
+        subprocess.run(cmd, check=True)
+        oj = load_json(tmp)
+        openblas_info = oj["openblas"]
+        rows.extend(oj["rows"])
+        loads.append(system_state("after openblas"))
+
     final = [C.finalize(r, roofline_data) for r in rows]
     mc = model_cost(final)
     print_main_table(final)
@@ -360,7 +384,7 @@ def main() -> None:
     for ld in loads:
         print(f"load {ld['label']:18s}: total {ld['cpu_percent_total']:5.1f}%  busiest core {ld['cpu_percent_max_core']:5.1f}%")
     save_json(args.out, {"machine": info, "loads": loads, "binding_overhead_us": overhead_s * 1e6,
-                         "torch": torch_info, "args": {k: str(v) for k, v in vars(args).items()},
+                         "torch": torch_info, "openblas": openblas_info, "args": {k: str(v) for k, v in vars(args).items()},
                          "rows": final, "model_cost": mc})
     print("saved", args.out)
 

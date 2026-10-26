@@ -22,8 +22,8 @@ def groups(rows: list[dict]) -> dict:
     return g
 
 
-def is_torch(kernel: str) -> bool:
-    return kernel.startswith(("torch", "moe_torch"))
+def is_baseline(kernel: str) -> bool:
+    return kernel.startswith(("torch", "moe_torch", "openblas"))
 
 
 def cheapest(per_t: dict, key: str = "cpu_s_per_1k_tok") -> dict:
@@ -64,10 +64,10 @@ def pct_list(g: dict, kern: str, m: int, regime: str) -> list:
 
 def answer(sh: dict, rl: dict) -> str:
     g = groups(sh["rows"])
-    ours = [k for k in g if not is_torch(k[0])]
+    ours = [k for k in g if not is_baseline(k[0])]
     n1 = sum(1 for k in ours if cheapest(g[k])["threads"] == 1)
     n2 = sum(1 for k in ours if g[k][1]["cpu_s_per_1k_tok"] <= 1.10 * cheapest(g[k])["cpu_s_per_1k_tok"])
-    m1 = [pt[1]["wall_us"] for k, pt in g.items() if k[2] == 1 and not is_torch(k[0])]
+    m1 = [pt[1]["wall_us"] for k, pt in g.items() if k[2] == 1 and not is_baseline(k[0])]
     fj = rl["fork_join_us"]
     sp, cr = [], []
     for kern in OURS_DENSE:
@@ -258,7 +258,7 @@ def model_notes(sh: dict, rl: dict) -> str:
 
 def thread_notes(sh: dict, rl: dict) -> str:
     g = groups(sh["rows"])
-    ours_m1 = [k for k in g if k[2] == 1 and not is_torch(k[0])]
+    ours_m1 = [k for k in g if k[2] == 1 and not is_baseline(k[0])]
     t1 = [k for k in ours_m1 if cheapest(g[k])["threads"] == 1]
     exc = [f"{k[0]} on `{k[1]}` ({k[3]})" for k in ours_m1 if k not in t1]
     fast = sorted({k[1] for k in ours_m1 if min(g[k].values(), key=lambda r: r["wall_us"])["threads"] > 1})

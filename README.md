@@ -24,4 +24,10 @@ Set `LITTLE_GEMM_LIB` to load another path.
 Before it loads the library, the package reads the `flags` line of `/proc/cpuinfo`.
 It raises `ImportError` and names each missing flag of `avx2`, `fma` and `f16c`.
 
-The torch comparison in `bench/torch_rows.py` needs the `bench` group: `uv run --group bench python bench/torch_rows.py`.
+The torch and OpenBLAS comparisons need the `bench` group.
+`bench/shapes.py` runs both baselines. `bench/square.py` runs the square sweep:
+
+```bash
+uv run --group bench python bench/shapes.py --only littlest
+uv run --group bench python bench/square.py
+```
