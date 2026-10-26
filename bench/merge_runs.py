@@ -44,6 +44,7 @@ def merge_shapes(paths: list[Path]) -> dict:
     first = runs[0]
     return {
         "machine": first["machine"], "torch": first.get("torch"),
+        "openblas": first.get("openblas"),
         "binding_overhead_us": statistics.median(r["binding_overhead_us"] for r in runs),
         "loads": [dict(ld, run=i) for i, run in enumerate(runs) for ld in run["loads"]],
         "merged_from": [str(p) for p in paths],

@@ -10,8 +10,9 @@ dependencies = [
 ]
 
 [dependency-groups]
-# Only bench/torch_rows.py needs torch: uv run --group bench ...
-bench = ["torch>=2.4"]
+# torch_rows.py needs torch and openblas_rows.py needs threadpoolctl:
+# uv run --group bench ...
+bench = ["torch>=2.4", "threadpoolctl"]
 
 [tool.uv]
 package = false

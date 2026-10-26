@@ -20,14 +20,20 @@ import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 
 from benchlib import THREADS, measure, save_json  # noqa: E402
-from cases import (DENSE, M_LIST, MOE, SEED, model_bytes, pool_copies, route,  # noqa: E402
-                   weight_bytes_dense, weight_bytes_moe)
+from cases import (DENSE, M_LIST, MOE, SEED, model_bytes, ms_of, pool_copies,  # noqa: E402
+                   route, weight_bytes_dense, weight_bytes_moe)
 
 
 # Intel OpenMP workers spin for KMP_BLOCKTIME (200 ms) after a region. Without
 # a pause, the spinners of the previous thread count would be billed to this
 # row as CPU time.
 SETTLE_S = 0.3
+
+
+def dense_call(x, w, y):
+    """Y = X @ W.T into a preallocated Y, the call a Linear layer makes."""
+    w_t = w.T
+    return lambda: torch.mm(x, w_t, out=y)
 
 
 def torch_moe(x, idx, gw, wg, wu, wd, e_count):
@@ -76,7 +82,7 @@ def main() -> None:
         rng = np.random.default_rng(SEED + si)
         w = (rng.standard_normal((d.n, d.k), dtype=np.float32) / np.sqrt(d.k)).astype(np.float32)
         wt = torch.from_numpy(w)
-        for m in M_LIST:
+        for m in ms_of(d):
             if args.quick and m == 16:
                 continue
             x = torch.from_numpy(rng.standard_normal((m, d.k), dtype=np.float32))
@@ -85,18 +91,15 @@ def main() -> None:
                 if regime == "model":
                     total = model_bytes(d.model, "torch_f32")
                     p = pool_copies(weight_bytes_dense("torch_f32", d.n, d.k), total)
-                    pool = [wt.clone().T for _ in range(p)]
+                    pool = [wt.clone() for _ in range(p)]
                     resident = total
                 else:
-                    pool, resident = [wt.T], 0
+                    pool, resident = [wt], 0
                 for t in args.threads:
                     torch.set_num_threads(t)
-                    cyc = itertools.cycle(pool)
-                    if len(pool) == 1:
-                        w0 = pool[0]
-                        call = lambda: torch.mm(x, w0, out=y)  # noqa: E731
-                    else:
-                        call = lambda: torch.mm(x, next(cyc), out=y)  # noqa: E731
+                    calls = [dense_call(x, w, y) for w in pool]
+                    cyc = itertools.cycle(calls)
+                    call = calls[0] if len(calls) == 1 else (lambda: next(cyc)())
                     time.sleep(SETTLE_S)
                     meas = measure(call, args.repeats, args.min_time)
                     rows.append({"kernel": "torch_f32", "shape": d.name, "kind": "dense",
