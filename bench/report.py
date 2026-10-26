@@ -57,7 +57,9 @@ def conditions(sh: dict, rl: dict) -> str:
     for ld in sh["loads"]:
         tag = f"run {names[ld['run']]}, " if "run" in ld and names else ""
         lines.append(f"  - {tag}shapes {ld['label']} ({ld['time']}): total {ld['cpu_percent_total']}%, busiest core {ld['cpu_percent_max_core']}%")
-    lines.append(f"  - roofline.py, first run start: total {rl['load_start']['cpu_percent_total']}%; last run end: total {rl['load_end']['cpu_percent_total']}%")
+    # shapes.py --refresh-roofline does not record the roofline load.
+    if "load_start" in rl:
+        lines.append(f"  - roofline.py, first run start: total {rl['load_start']['cpu_percent_total']}%; last run end: total {rl['load_end']['cpu_percent_total']}%")
     return "\n".join(lines)
 
 
