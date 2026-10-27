@@ -152,6 +152,37 @@ LITTLE_API int little_moe_grouped(
     const void *wg, const uint16_t *wg_s, const void *wu, const uint16_t *wu_s,
     const void *wd, const uint16_t *wd_s, float *y, int threads);
 
+/*
+ * Training forward for f32 experts: little_moe_grouped plus the state the
+ * backward needs, written to caller buffers in expert order.
+ *   g, u:     [t * topk][f]   gate and up before SwiGLU.
+ *   yb:       [t * topk][h]   expert output before the gate weight.
+ *   slot2pos: [t * topk]      row of slot s in expert order (stable sort).
+ * wg, wu, wd are little_f32_pack panels of Gate [F][H], Up [F][H], Down [H][F]
+ * per expert. y is the same bits as little_moe_grouped returns.
+ */
+LITTLE_API int little_moe_grouped_save(
+    const float *x, int64_t t, int64_t h, int64_t f, int64_t e, int64_t topk,
+    const int32_t *expert_idx, const float *gate_w, const float *wg,
+    const float *wu, const float *wd, float *y, float *g, float *u, float *yb,
+    int32_t *slot2pos, int threads);
+
+/*
+ * Backward of little_moe_grouped_save, given dy [t][h] of y.
+ *   wg_t, wu_t: per expert, little_f32_pack_t panels of Gate^T and Up^T
+ *               (N = h, K = f). wd_t: panels of Down^T (N = f, K = h).
+ *   dx [t][h], dgate_w [t][topk], dwg and dwu [e][f][h], dwd [e][h][f].
+ * An expert with no tokens gets zero weight gradients. Each output has one
+ * fixed sum order, so the bits do not depend on `threads`.
+ * Returns -1 when slot2pos is not the stable sort of expert_idx.
+ */
+LITTLE_API int little_moe_grouped_bwd(
+    const float *x, int64_t t, int64_t h, int64_t f, int64_t e, int64_t topk,
+    const int32_t *expert_idx, const float *gate_w, const int32_t *slot2pos,
+    const float *g, const float *u, const float *yb, const float *wg_t,
+    const float *wu_t, const float *wd_t, const float *dy, float *dx,
+    float *dwg, float *dwu, float *dwd, float *dgate_w, int threads);
+
 /* ---- probes: peak rates for the roofline -------------------------------- */
 
 /* Each returns the aggregate rate over `threads` threads. */

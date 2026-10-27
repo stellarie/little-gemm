@@ -188,3 +188,142 @@ def test_matrix_bytes_match_python_layouts(rng):
     t, ts = ig.t2_quantize(w)
     assert ig.lib.little_matrix_bytes(ig.FMT_T2, n, k) == ig.t2_pack(t).nbytes
     assert ig.lib.little_scale_bytes(ig.FMT_T2, n, k) == ts.nbytes
+
+
+# ---- training forward state and backward (f32) -----------------------------
+
+def bwd_inputs(rng, e, t, topk, f, h, idx=None):
+    wg, wu, wd = make_weights(rng, e, f, h)
+    if idx is None:
+        idx, _ = route(rng, t, e, topk)
+    gw = rng.random((t, topk), dtype=np.float32)
+    gw /= gw.sum(axis=1, keepdims=True)
+    x = rng.standard_normal((t, h), dtype=np.float32)
+    dy = rng.standard_normal((t, h), dtype=np.float32)
+    return wg, wu, wd, idx, gw, x, dy
+
+
+def run_bwd(wg, wu, wd, idx, gw, x, dy, threads):
+    f = wg.shape[1]
+    packed = ig.moe_pack(ig.FMT_F32, wg, wu, wd)
+    packed_t = ig.moe_pack_t(wg, wu, wd)
+    y, saved = ig.moe_grouped_save(packed, x, idx, gw, f, threads)
+    return y, saved, ig.moe_grouped_bwd(packed_t, x, idx, gw, saved, dy, f, threads)
+
+
+def routing_cases(rng):
+    """(name, e, t, topk, idx or None). Covers top-1, top-2, empty and full experts."""
+    t = 150
+    return [
+        ("top1", 8, t, 1, None),
+        ("top2", 8, t, 2, None),
+        ("top2_empty_experts", 8, t, 2, route(rng, t, 8, 2, skip=(3, 6))[0]),
+        ("top1_one_expert_all", 4, t, 1, np.zeros((t, 1), dtype=np.int32)),
+        ("top2_two_experts_all", 2, t, 2, np.tile(np.array([[1, 0]], dtype=np.int32), (t, 1))),
+        ("top2_few_tokens", 8, 3, 2, None),
+        ("single_token", 8, 1, 2, None),
+    ]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("f,h", [(256, 384), (40, 70), (683, 256), (16, 8)])
+def test_save_matches_forward_and_reference(rng, threads, f, h):
+    for name, e, t, topk, idx in routing_cases(rng):
+        wg, wu, wd, idx, gw, x, dy = bwd_inputs(rng, e, t, topk, f, h, idx)
+        packed = ig.moe_pack(ig.FMT_F32, wg, wu, wd)
+        y, saved = ig.moe_grouped_save(packed, x, idx, gw, f, threads)
+        np.testing.assert_array_equal(y, ig.moe_grouped(packed, x, idx, gw, f, threads), err_msg=name)
+        want_y, want_g, want_u, want_yb, want_s2p = ref.moe_save_ref(x, idx, gw, wg, wu, wd)
+        np.testing.assert_array_equal(saved["slot2pos"], want_s2p, err_msg=name)
+        assert_close(saved["g"], want_g, rtol=1e-4, atol_frac=1e-4)
+        assert_close(saved["u"], want_u, rtol=1e-4, atol_frac=1e-4)
+        assert_close(saved["yb"], want_yb, rtol=1e-4, atol_frac=1e-4)
+        assert_close(y, want_y, rtol=1e-4, atol_frac=1e-4)
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("f,h", [(256, 384), (40, 70), (683, 256), (16, 8)])
+def test_bwd_matches_reference(rng, threads, f, h):
+    for name, e, t, topk, idx in routing_cases(rng):
+        wg, wu, wd, idx, gw, x, dy = bwd_inputs(rng, e, t, topk, f, h, idx)
+        _, _, got = run_bwd(wg, wu, wd, idx, gw, x, dy, threads)
+        want = ref.moe_bwd_ref(x, idx, gw, wg, wu, wd, dy)
+        for label, a, b in zip(("dx", "dwg", "dwu", "dwd", "dgate_w"), got, want):
+            assert a.shape == b.shape, (name, label)
+            assert_close(a, b, rtol=1e-4, atol_frac=1e-4)
+        counts = np.bincount(idx.reshape(-1), minlength=e)
+        for empty in np.flatnonzero(counts == 0):
+            for w in got[1:4]:
+                assert not w[empty].any(), (name, int(empty))
+
+
+def test_bwd_threads_do_not_change_bits(rng):
+    f, h = 256, 384
+    for name, e, t, topk, idx in routing_cases(rng):
+        wg, wu, wd, idx, gw, x, dy = bwd_inputs(rng, e, t, topk, f, h, idx)
+        base = run_bwd(wg, wu, wd, idx, gw, x, dy, 1)[2]
+        for th in (2, 5, 16):
+            for a, b in zip(run_bwd(wg, wu, wd, idx, gw, x, dy, th)[2], base):
+                np.testing.assert_array_equal(a, b, err_msg=f"{name} threads={th}")
+
+
+def test_bwd_empty_batch_zeroes_weight_gradients(rng):
+    e, f, h, topk = 4, 32, 48, 2
+    wg, wu, wd, idx, gw, x, dy = bwd_inputs(rng, e, 0, topk, f, h, np.zeros((0, topk), dtype=np.int32))
+    dwg, dwu, dwd = run_bwd(wg, wu, wd, idx, gw, x, dy, 2)[2][1:4]
+    for w in (dwg, dwu, dwd):
+        assert w.size and not w.any()
+
+
+def test_bwd_rejects_state_that_is_not_the_stable_sort(rng):
+    e, f, h, topk, t = 4, 32, 48, 2, 10
+    wg, wu, wd, idx, gw, x, dy = bwd_inputs(rng, e, t, topk, f, h)
+    packed_t = ig.moe_pack_t(wg, wu, wd)
+    _, saved = ig.moe_grouped_save(ig.moe_pack(ig.FMT_F32, wg, wu, wd), x, idx, gw, f)
+    bad = dict(saved)
+    bad["slot2pos"] = saved["slot2pos"].copy()
+    bad["slot2pos"][[0, 1]] = bad["slot2pos"][[1, 0]]
+    with pytest.raises(RuntimeError):
+        ig.moe_grouped_bwd(packed_t, x, idx, gw, bad, dy, f)
+    dup = dict(saved)
+    dup["slot2pos"] = saved["slot2pos"].copy()
+    dup["slot2pos"][1] = dup["slot2pos"][0]
+    with pytest.raises(RuntimeError):
+        ig.moe_grouped_bwd(packed_t, x, idx, gw, dup, dy, f)
+
+
+def test_bwd_reference_matches_finite_differences(rng):
+    # The kernel tests share the reference, so check its calculus on its own.
+    e, t, topk, f, h = 4, 5, 2, 6, 5
+    wg, wu, wd = (a.astype(np.float64) for a in make_weights(rng, e, f, h, scale=0.5))
+    idx, gw = route(rng, t, e, topk)
+    x = rng.standard_normal((t, h))
+    dy = rng.standard_normal((t, h))
+    gw = gw.astype(np.float64)
+
+    def loss(x_, wg_, wu_, wd_, gw_):
+        return float((ref.moe_save_ref(x_, idx, gw_, wg_, wu_, wd_)[0] * dy).sum())
+
+    point = [x, wg, wu, wd, gw]
+    grads = ref.moe_bwd_ref(x, idx, gw, wg, wu, wd, dy)
+    order = (0, 1, 2, 3, 4)
+    got = [grads[0], grads[1], grads[2], grads[3], grads[4]]
+    eps = 1e-6
+    for i in order:
+        d = rng.standard_normal(point[i].shape)
+        plus = list(point)
+        minus = list(point)
+        plus[i] = point[i] + eps * d
+        minus[i] = point[i] - eps * d
+        fd = (loss(*plus) - loss(*minus)) / (2 * eps)
+        assert abs(fd - float((got[i] * d).sum())) < 1e-6 * max(1.0, abs(fd)), i
+
+
+@pytest.mark.parametrize("name", ["little_moe_grouped", "little_moe_grouped_save",
+                                  "little_moe_grouped_bwd"])
+def test_binding_arity_matches_header(name):
+    # A short argtypes list passes the last pointer as a 32-bit int, which
+    # works only while buffers sit below 4 GiB.
+    header = (Path(__file__).resolve().parents[1] / "include" / "little_gemm.h").read_text()
+    decl = header.split(f"LITTLE_API int {name}(")[1].split(");")[0]
+    assert len(getattr(ig.lib, name).argtypes) == decl.count(",") + 1

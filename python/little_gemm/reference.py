@@ -205,3 +205,70 @@ def moe_ref(x, idx, gate_w, wg, wu, wd) -> np.ndarray:
             w = 1.0 if gate_w is None else float(gate_w[ti, j])
             y[ti] += w * (wd[e].astype(np.float64) @ hid)
     return y
+
+
+def silu_grad(a: np.ndarray) -> np.ndarray:
+    a = a.astype(np.float64)
+    s = 1.0 / (1.0 + np.exp(-a))
+    return s * (1.0 + a * (1.0 - s))
+
+
+def moe_route_ref(idx: np.ndarray, e: int):
+    """Stable sort of slots by expert. Returns (slot2pos, pos2slot)."""
+    flat = np.asarray(idx).reshape(-1)
+    pos2slot = np.argsort(flat, kind="stable").astype(np.int32)
+    slot2pos = np.empty_like(pos2slot)
+    slot2pos[pos2slot] = np.arange(flat.size, dtype=np.int32)
+    return slot2pos, pos2slot
+
+
+def moe_save_ref(x, idx, gate_w, wg, wu, wd):
+    """fp64 forward. Returns y and (g, u, yb, slot2pos) in expert order."""
+    t, h = x.shape
+    topk = idx.shape[1]
+    f = wg.shape[1]
+    slot2pos, _ = moe_route_ref(idx, wg.shape[0])
+    g = np.zeros((t * topk, f))
+    u = np.zeros((t * topk, f))
+    yb = np.zeros((t * topk, h))
+    y = np.zeros((t, h))
+    x64 = x.astype(np.float64)
+    for ti in range(t):
+        for j in range(topk):
+            s = ti * topk + j
+            e = idx[ti, j]
+            p = slot2pos[s]
+            g[p] = wg[e].astype(np.float64) @ x64[ti]
+            u[p] = wu[e].astype(np.float64) @ x64[ti]
+            yb[p] = wd[e].astype(np.float64) @ (silu(g[p]) * u[p])
+            y[ti] += float(gate_w[ti, j]) * yb[p]
+    return y, g, u, yb, slot2pos
+
+
+def moe_bwd_ref(x, idx, gate_w, wg, wu, wd, dy):
+    """fp64 backward, one slot at a time. Returns (dx, dwg, dwu, dwd, dgate_w)."""
+    t, h = x.shape
+    topk = idx.shape[1]
+    x64 = x.astype(np.float64)
+    dy64 = dy.astype(np.float64)
+    dx = np.zeros((t, h))
+    dwg = np.zeros(wg.shape)
+    dwu = np.zeros(wu.shape)
+    dwd = np.zeros(wd.shape)
+    dgw = np.zeros((t, topk))
+    for ti in range(t):
+        for j in range(topk):
+            e = idx[ti, j]
+            g = wg[e].astype(np.float64) @ x64[ti]
+            u = wu[e].astype(np.float64) @ x64[ti]
+            hid = silu(g) * u
+            dgw[ti, j] = dy64[ti] @ (wd[e].astype(np.float64) @ hid)
+            dyb = float(gate_w[ti, j]) * dy64[ti]
+            dh = wd[e].astype(np.float64).T @ dyb
+            dg = dh * u * silu_grad(g)
+            du = dh * silu(g)
+            dx[ti] += wg[e].astype(np.float64).T @ dg + wu[e].astype(np.float64).T @ du
+            dwd[e] += np.outer(dyb, hid)
+            dwg[e] += np.outer(dg, x64[ti])
+            dwu[e] += np.outer(du, x64[ti])
+    return dx, dwg, dwu, dwd, dgw

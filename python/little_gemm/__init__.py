@@ -104,6 +104,16 @@ _sig = {
         [c_int, _P, c_int64, c_int64, c_int64, c_int64, c_int64, _P, _P,
          _P, _P, _P, _P, _P, _P, _P, c_int],
     ),
+    "little_moe_grouped_save": (
+        c_int,
+        [_P, c_int64, c_int64, c_int64, c_int64, c_int64, _P, _P,
+         _P, _P, _P, _P, _P, _P, _P, _P, c_int],
+    ),
+    "little_moe_grouped_bwd": (
+        c_int,
+        [_P, c_int64, c_int64, c_int64, c_int64, c_int64, _P, _P, _P,
+         _P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _P, _P, c_int],
+    ),
     "little_probe_fma_gflops": (c_double, [c_int, c_int64]),
     "little_probe_i8dot_gops": (c_double, [c_int, c_int64]),
     "little_probe_read_gbs": (c_double, [c_int, c_int64, c_int64]),
@@ -326,3 +336,71 @@ def moe_grouped(packed: dict, x: np.ndarray, idx: np.ndarray,
         ptr(packed["d"]), ptr(packed["d_s"]), ptr(y), threads)
     _check(rc, "moe_grouped")
     return y
+
+
+def moe_pack_t(w_gate: np.ndarray, w_up: np.ndarray, w_down: np.ndarray,
+               threads: int = 1) -> dict:
+    """Pack the transposes for ``moe_grouped_bwd``. Shapes: gate/up [E,F,H], down [E,H,F].
+
+    ``gt`` and ``ut`` hold Gate^T and Up^T (N=H, K=F). ``dt`` holds Down^T (N=F, K=H).
+    """
+    out = {"fmt": FMT_F32}
+    for name, w in (("gt", w_gate), ("ut", w_up), ("dt", w_down)):
+        w = _f32c(w)
+        out[name] = aligned_copy(np.stack([f32_pack_t(w[e], threads) for e in range(w.shape[0])]))
+    return out
+
+
+def moe_grouped_save(packed: dict, x: np.ndarray, idx: np.ndarray,
+                     gate_w: np.ndarray, f: int, threads: int = 1):
+    """f32 forward that keeps the backward state. Returns (y, saved).
+
+    ``saved`` holds g and u [slots,F], yb [slots,H], slot2pos [slots], all in
+    expert order. ``gate_w`` is required.
+    """
+    if packed["fmt"] != FMT_F32:
+        raise ValueError("moe_grouped_save needs f32 packs")
+    x = _f32c(x)
+    t, h = x.shape
+    idx = np.ascontiguousarray(idx, dtype=np.int32)
+    topk = idx.shape[1]
+    e = packed["g"].shape[0]
+    gw = _f32c(gate_w)
+    slots = t * topk
+    y = np.empty((t, h), dtype=np.float32)
+    saved = {"g": np.empty((slots, f), dtype=np.float32),
+             "u": np.empty((slots, f), dtype=np.float32),
+             "yb": np.empty((slots, h), dtype=np.float32),
+             "slot2pos": np.empty(slots, dtype=np.int32)}
+    rc = lib.little_moe_grouped_save(
+        ptr(x), t, h, f, e, topk, ptr(idx), ptr(gw),
+        ptr(packed["g"]), ptr(packed["u"]), ptr(packed["d"]), ptr(y),
+        ptr(saved["g"]), ptr(saved["u"]), ptr(saved["yb"]), ptr(saved["slot2pos"]),
+        threads)
+    _check(rc, "moe_grouped_save")
+    return y, saved
+
+
+def moe_grouped_bwd(packed_t: dict, x: np.ndarray, idx: np.ndarray,
+                    gate_w: np.ndarray, saved: dict, dy: np.ndarray, f: int,
+                    threads: int = 1):
+    """Returns (dx [T,H], dwg [E,F,H], dwu [E,F,H], dwd [E,H,F], dgate_w [T,topk])."""
+    x = _f32c(x)
+    dy = _f32c(dy)
+    t, h = x.shape
+    idx = np.ascontiguousarray(idx, dtype=np.int32)
+    topk = idx.shape[1]
+    e = packed_t["gt"].shape[0]
+    gw = _f32c(gate_w)
+    dx = np.empty((t, h), dtype=np.float32)
+    dwg = np.empty((e, f, h), dtype=np.float32)
+    dwu = np.empty((e, f, h), dtype=np.float32)
+    dwd = np.empty((e, h, f), dtype=np.float32)
+    dgw = np.empty((t, topk), dtype=np.float32)
+    rc = lib.little_moe_grouped_bwd(
+        ptr(x), t, h, f, e, topk, ptr(idx), ptr(gw), ptr(saved["slot2pos"]),
+        ptr(saved["g"]), ptr(saved["u"]), ptr(saved["yb"]),
+        ptr(packed_t["gt"]), ptr(packed_t["ut"]), ptr(packed_t["dt"]), ptr(dy),
+        ptr(dx), ptr(dwg), ptr(dwu), ptr(dwd), ptr(dgw), threads)
+    _check(rc, "moe_grouped_bwd")
+    return dx, dwg, dwu, dwd, dgw
