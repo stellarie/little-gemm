@@ -233,11 +233,11 @@ int little_moe_grouped(int fmt, const float *x, int64_t t, int64_t h,
         }
 
     if (quantized) {
-        c.xv = (act_view){NULL, c.xgq, c.xgs, c.xgb, c.hpa};
-        c.hv = (act_view){NULL, c.hq, c.hs, c.hbs, c.fpa};
+        c.xv = (act_view){NULL, c.xgq, c.xgs, c.xgb, c.hpa, NULL};
+        c.hv = (act_view){NULL, c.hq, c.hs, c.hbs, c.fpa, NULL};
     } else {
-        c.xv = (act_view){c.xgf, NULL, NULL, NULL, h};
-        c.hv = (act_view){c.hb, NULL, NULL, NULL, f};
+        c.xv = (act_view){c.xgf, NULL, NULL, NULL, h, NULL};
+        c.hv = (act_view){c.hb, NULL, NULL, NULL, f, NULL};
     }
     const int64_t n_gu = c.nblk * c.nft;
     const int64_t n_dn = c.nblk * c.nht;

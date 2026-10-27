@@ -241,7 +241,7 @@ int little_f32_gemm(const float *x, int64_t m, const float *wp, int64_t n,
     }
     const int nt = clamp_threads(threads);
     const wmat w = {LITTLE_FMT_F32, wp, NULL, n, k};
-    const act_view a = {x, NULL, NULL, NULL, k};
+    const act_view a = {x, NULL, NULL, NULL, k, NULL};
     const int64_t np = ceil_div_i64(n, F32_NR);
     /* One thread skips OpenMP: a parallel region costs about 3 us even then. */
     if (nt == 1) {

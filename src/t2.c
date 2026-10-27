@@ -173,7 +173,7 @@ int little_t2_gemm_q(const int8_t *xq, const float *xs, const int32_t *bsum,
     }
     const int nt = clamp_threads(threads);
     const wmat w = {LITTLE_FMT_T2, wp, ws, n, k};
-    const act_view a = {NULL, xq, xs, bsum, little_act_kp(k)};
+    const act_view a = {NULL, xq, xs, bsum, little_act_kp(k), NULL};
     if (nt == 1) {
         for (int64_t m0 = 0; m0 < m; m0 += (m == 1 ? 1 : T2_MBLK)) {
             int64_t m1 = m == 1 ? 1 : min_i64(m, m0 + T2_MBLK);

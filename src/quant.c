@@ -71,6 +71,46 @@ void little_act_quantize(const float *x, int64_t m, int64_t k, int8_t *xq,
                             bsum ? bsum + r * nbs : NULL);
 }
 
+/* Each 128 block gets its own scale, as in little_quantize_row. */
+static void quantize_row_blk(const float *x, int64_t k, int64_t kp, int8_t *q,
+                             float *xs) {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    for (int64_t b = 0; b < kp / 128; b++) {
+        const int64_t k0 = b * 128;
+        float tmp[128];
+        const float *src = x + k0;
+        if (k - k0 < 128) {
+            memset(tmp, 0, sizeof tmp);
+            memcpy(tmp, src, (size_t)(k - k0) * sizeof(float));
+            src = tmp;
+        }
+        __m256 vmax = _mm256_setzero_ps();
+        for (int i = 0; i < 128; i += 8)
+            vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(src + i)));
+        const float amax = hmax256(vmax);
+        /* Same two float ops as the numpy reference. */
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        xs[b] = amax / 127.0f;
+        const __m256 vinv = _mm256_set1_ps(inv);
+        for (int i = 0; i < 128; i += 32) quant32(src + i, vinv, q + k0 + i);
+    }
+}
+
+void little_act_quantize_blk(const float *x, int64_t m, int64_t k, int8_t *xq,
+                             float *xs, int threads) {
+    const int64_t kp = little_act_kp(k);
+    const int64_t nbs = kp / 128;
+    const int nt = clamp_threads(threads);
+    if (nt == 1 || m < 32) {
+        for (int64_t r = 0; r < m; r++)
+            quantize_row_blk(x + r * k, k, kp, xq + r * kp, xs + r * nbs);
+        return;
+    }
+#pragma omp parallel for num_threads(nt) schedule(static)
+    for (int64_t r = 0; r < m; r++)
+        quantize_row_blk(x + r * k, k, kp, xq + r * kp, xs + r * nbs);
+}
+
 int64_t little_q8_kp(int64_t k) { return round_up_i64(k, LITTLE_Q8_BLOCK); }
 
 void little_q8_quantize(const float *w, int64_t n, int64_t k, int pow2_scale,

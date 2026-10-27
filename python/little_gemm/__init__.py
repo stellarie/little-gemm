@@ -80,11 +80,14 @@ _sig = {
     "little_f32_gemv": (c_int, [_P, _P, c_int64, c_int64, _P, c_int]),
     "little_act_kp": (c_int64, [c_int64]),
     "little_act_quantize": (None, [_P, c_int64, c_int64, _P, _P, _P, c_int]),
+    "little_act_quantize_blk": (None, [_P, c_int64, c_int64, _P, _P, c_int]),
     "little_q8_kp": (c_int64, [c_int64]),
     "little_q8_quantize": (None, [_P, c_int64, c_int64, c_int, _P, _P]),
     "little_q8_gemm": (c_int, [_P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
     "little_q8_gemv": (c_int, [_P, _P, _P, c_int64, c_int64, _P, c_int]),
     "little_q8_gemm_q": (c_int, [_P, _P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_q8_gemm_qb": (c_int, [_P, _P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
+    "little_q8_gemm_b": (c_int, [_P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
     "little_q8_gemm_deq": (c_int, [_P, c_int64, _P, _P, c_int64, c_int64, _P, c_int]),
     "little_t2_kp": (c_int64, [c_int64]),
     "little_t2_quantize": (None, [_P, c_int64, c_int64, _P, _P]),
@@ -207,6 +210,17 @@ def act_quantize(x: np.ndarray, threads: int = 1):
     return xq, xs, bs
 
 
+def act_quantize_blk(x: np.ndarray, threads: int = 1):
+    """One scale per 128 columns. Returns (xq [M,kp] int8, xs [M,kp/128] fp32)."""
+    x = _f32c(x)
+    m, k = x.shape
+    kp = lib.little_act_kp(k)
+    xq = np.empty((m, kp), dtype=np.int8)
+    xs = np.empty((m, kp // 128), dtype=np.float32)
+    lib.little_act_quantize_blk(ptr(x), m, k, ptr(xq), ptr(xs), threads)
+    return xq, xs
+
+
 # ---- q8 --------------------------------------------------------------------
 
 def q8_quantize(w: np.ndarray, pow2_scale: bool = False):
@@ -219,12 +233,19 @@ def q8_quantize(w: np.ndarray, pow2_scale: bool = False):
     return wq, ws
 
 
-def q8_gemm(x, wq, ws, k: int, threads: int = 1, deq: bool = False) -> np.ndarray:
+def q8_gemm(x, wq, ws, k: int, threads: int = 1, deq: bool = False,
+            act: str = "row") -> np.ndarray:
+    """``act`` picks the activation scales: "row" or "blk". ``deq`` ignores it."""
+    if act not in ("row", "blk"):
+        raise ValueError(f"act must be 'row' or 'blk', got {act!r}")
     x = _f32c(x)
     m = x.shape[0]
     n = wq.shape[0]
     y = np.empty((m, n), dtype=np.float32)
-    fn = lib.little_q8_gemm_deq if deq else lib.little_q8_gemm
+    if deq:
+        fn = lib.little_q8_gemm_deq
+    else:
+        fn = lib.little_q8_gemm_b if act == "blk" else lib.little_q8_gemm
     _check(fn(ptr(x), m, ptr(wq), ptr(ws), n, k, ptr(y), threads), "q8_gemm")
     return y
 

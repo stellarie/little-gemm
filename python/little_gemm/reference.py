@@ -54,6 +54,24 @@ def act_quantize_ref(x: np.ndarray):
     return xq, xs, bs
 
 
+def act_quantize_blk_ref(x: np.ndarray):
+    """One scale per 128 columns of each row. Pad columns are 0 and never count."""
+    x = np.asarray(x, dtype=np.float32)
+    m, k = x.shape
+    kp = round_up(k, ACT_PAD)
+    nb = kp // ACT_PAD
+    padded = np.zeros((m, kp), dtype=np.float32)
+    padded[:, :k] = x
+    blocks = padded.reshape(m, nb, ACT_PAD)
+    amax = np.abs(blocks).max(axis=2).astype(np.float32)
+    inv = np.where(amax > 0, np.float32(127.0) / np.where(amax > 0, amax, np.float32(1)), np.float32(0))
+    inv = inv.astype(np.float32)
+    xs = (amax / np.float32(127.0)).astype(np.float32)
+    q = np.rint(blocks * inv[:, :, None]).astype(np.float32)
+    xq = np.clip(q, -127, 127).astype(np.int8).reshape(m, kp)
+    return xq, xs
+
+
 # ---- q8 --------------------------------------------------------------------
 
 def q8_quantize_ref(w: np.ndarray, pow2_scale: bool = False):
@@ -91,6 +109,16 @@ def q8_gemm_ref(x: np.ndarray, wq: np.ndarray, ws: np.ndarray) -> np.ndarray:
     wd = q8_dequant_ref(wq, ws).astype(np.float64)
     xd = xq.astype(np.float64) * xs.astype(np.float64)[:, None]
     kp = wq.shape[1]
+    return xd[:, :kp] @ wd.T
+
+
+def q8_gemm_qb_ref(x: np.ndarray, wq: np.ndarray, ws: np.ndarray) -> np.ndarray:
+    """Block-scale activations: quantized x times dequantized weights, in fp64."""
+    xq, xs = act_quantize_blk_ref(x)
+    m = xq.shape[0]
+    kp = wq.shape[1]
+    wd = q8_dequant_ref(wq, ws).astype(np.float64)
+    xd = (xq.astype(np.float64).reshape(m, -1, ACT_PAD) * xs.astype(np.float64)[:, :, None]).reshape(m, -1)
     return xd[:, :kp] @ wd.T
 
 

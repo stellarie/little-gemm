@@ -66,6 +66,11 @@ LITTLE_API void little_act_quantize(const float *x, int64_t m, int64_t k,
                                     int8_t *xq, float *xs, int32_t *bsum,
                                     int threads);
 
+/* One fp32 scale per 128 block of each row: xs is [M][kp/128] (amax/127).
+ * Zero columns past K never count toward amax. */
+LITTLE_API void little_act_quantize_blk(const float *x, int64_t m, int64_t k,
+                                        int8_t *xq, float *xs, int threads);
+
 /* ---- q8: int8 weights, one fp16 scale per 32 values --------------------- */
 
 /* wq is [N][kp32] int8 in [-127,127]. ws is [N][kp32/32] fp16 bit patterns.
@@ -84,6 +89,14 @@ LITTLE_API int little_q8_gemv(const float *x, const int8_t *wq,
 LITTLE_API int little_q8_gemm_q(const int8_t *xq, const float *xs, int64_t m,
                                 const int8_t *wq, const uint16_t *ws,
                                 int64_t n, int64_t k, float *y, int threads);
+/* Block-scale activations. xs is [M][kp/128] from little_act_quantize_blk.
+ * The default row-scale entry points keep their outputs. */
+LITTLE_API int little_q8_gemm_qb(const int8_t *xq, const float *xs, int64_t m,
+                                 const int8_t *wq, const uint16_t *ws,
+                                 int64_t n, int64_t k, float *y, int threads);
+LITTLE_API int little_q8_gemm_b(const float *x, int64_t m, const int8_t *wq,
+                                const uint16_t *ws, int64_t n, int64_t k,
+                                float *y, int threads);
 /* Dequantize weights to fp32 and run the f32 GEMM. For large M. */
 LITTLE_API int little_q8_gemm_deq(const float *x, int64_t m, const int8_t *wq,
                                   const uint16_t *ws, int64_t n, int64_t k,

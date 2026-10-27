@@ -88,6 +88,7 @@ typedef struct {
     const float *xs;   /* per-row scale for xq */
     const int32_t *bs; /* per-row, per-128-block sums of xq (t2 only) */
     int64_t ld;        /* elements between rows of xf or xq */
+    const float *xsb;  /* per-128-block scales [rows][ld/128], q8 only; NULL = use xs */
 } act_view;
 
 /* `d` holds panels (f32), int8 (q8), or packed bytes (t2). */
