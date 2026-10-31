@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 from ctypes import c_double, c_float, c_int, c_int64, c_void_p
 from pathlib import Path
 
@@ -19,9 +20,10 @@ Q8_BLOCK, T2_BLOCK, ACT_PAD = 32, 128, 128
 
 CPUINFO = Path("/proc/cpuinfo")
 REQUIRED_CPU_FLAGS = ("avx2", "fma", "f16c")
+PF_AVX2_INSTRUCTIONS_AVAILABLE = 40
 
 
-def missing_cpu_flags(cpuinfo: str | os.PathLike = CPUINFO) -> list[str]:
+def _missing_cpu_flags_cpuinfo(cpuinfo: str | os.PathLike) -> list[str]:
     """Return the required CPU flags absent from the first `flags` line.
 
     Returns an empty list when the file cannot be read, so a sandbox
@@ -41,7 +43,33 @@ def missing_cpu_flags(cpuinfo: str | os.PathLike = CPUINFO) -> list[str]:
     return [flag for flag in REQUIRED_CPU_FLAGS if flag not in flags]
 
 
-def check_cpu_flags(cpuinfo: str | os.PathLike = CPUINFO) -> None:
+def _win32_feature_present(feature: int) -> bool:
+    return bool(ctypes.WinDLL("kernel32").IsProcessorFeaturePresent(feature))
+
+
+def _missing_cpu_flags_win32() -> list[str]:
+    """Return ["avx2"] when Windows reports no AVX2.
+
+    Windows has no processor feature for FMA or F16C. A CPU with AVX2
+    has both.
+    """
+    if _win32_feature_present(PF_AVX2_INSTRUCTIONS_AVAILABLE):
+        return []
+    return ["avx2"]
+
+
+def missing_cpu_flags(cpuinfo: str | os.PathLike | None = None) -> list[str]:
+    """Return the required CPU flags this CPU lacks.
+
+    An explicit `cpuinfo` path always reads that file. Without it, Windows
+    asks the OS and every other host reads /proc/cpuinfo.
+    """
+    if cpuinfo is None and sys.platform == "win32":
+        return _missing_cpu_flags_win32()
+    return _missing_cpu_flags_cpuinfo(CPUINFO if cpuinfo is None else cpuinfo)
+
+
+def check_cpu_flags(cpuinfo: str | os.PathLike | None = None) -> None:
     """Raise ImportError that names each missing CPU flag."""
     missing = missing_cpu_flags(cpuinfo)
     if missing:
@@ -50,17 +78,28 @@ def check_cpu_flags(cpuinfo: str | os.PathLike = CPUINFO) -> None:
         )
 
 
+def _build_target() -> tuple[str, list[Path], str]:
+    """Return the library file name, its build directories, and the build command."""
+    build = ROOT / "build"
+    if sys.platform == "win32":
+        return (
+            "little_gemm.dll",
+            [build, build / "Release"],
+            "cmake -S . -B build -G Ninja && cmake --build build",
+        )
+    return "liblittle_gemm.so", [build], "cmake -S . -B build && cmake --build build"
+
+
 def _find_lib() -> Path:
     env = os.environ.get("LITTLE_GEMM_LIB")
     if env:
         return Path(env)
-    cand = ROOT / "build" / "liblittle_gemm.so"
-    if cand.exists():
-        return cand
-    raise FileNotFoundError(
-        "little_gemm library not built. Run: "
-        "cmake -S . -B build && cmake --build build"
-    )
+    name, build_dirs, command = _build_target()
+    for build_dir in build_dirs:
+        cand = build_dir / name
+        if cand.exists():
+            return cand
+    raise FileNotFoundError(f"little_gemm library not built. Run: {command}")
 
 
 check_cpu_flags()

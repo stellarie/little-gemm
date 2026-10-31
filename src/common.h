@@ -14,6 +14,7 @@
 #endif
 
 #include "little_gemm.h"
+#include "platform.h"
 
 #define INLINE static inline __attribute__((always_inline))
 

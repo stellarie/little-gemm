@@ -13,11 +13,11 @@ int little_max_threads(void) {
 void *little_alloc(size_t bytes) {
     if (bytes == 0) bytes = 64;
     bytes = (bytes + 63) & ~(size_t)63;
-    return aligned_alloc(64, bytes);
+    return little_os_aligned_alloc(64, bytes);
 }
 
 void little_free(void *p) {
-    free(p);
+    little_os_aligned_free(p);
 }
 
 /* One cached arena. It avoids page faults from large malloc/free pairs on

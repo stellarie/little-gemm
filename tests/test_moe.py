@@ -160,8 +160,9 @@ def test_batch_one_ignores_unselected_experts(rng, fmt):
 
 @pytest.mark.parametrize("fmt", FMTS)
 def test_batch_one_never_touches_unselected_expert_memory(fmt):
-    # Unselected experts sit on PROT_NONE pages. A read would crash the
-    # child process, so the check runs in a subprocess.
+    # Unselected experts sit on PROT_NONE or PAGE_NOACCESS pages.
+    # A read would crash the child process, so the
+    # check runs in a subprocess.
     script = Path(__file__).with_name("_moe_noaccess.py")
     r = subprocess.run([sys.executable, str(script), str(fmt)], capture_output=True, text=True)
     assert r.returncode == 0 and "OK" in r.stdout, (r.returncode, r.stdout, r.stderr)

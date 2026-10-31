@@ -45,6 +45,7 @@ def test_file_without_flags_line_reports_every_flag(tmp_path):
     assert ig.missing_cpu_flags(path) == ["avx2", "fma", "f16c"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="reads /proc/cpuinfo")
 def test_import_runs_the_check_before_loading_the_library(tmp_path):
     fake = write_cpuinfo(tmp_path / "cpuinfo", "sse2 fma f16c")
     child = (
@@ -53,6 +54,31 @@ def test_import_runs_the_check_before_loading_the_library(tmp_path):
         f"def fake_open(f, *a, **k):\n"
         f"    return real_open({str(fake)!r} if str(f) == '/proc/cpuinfo' else f, *a, **k)\n"
         "builtins.open = fake_open\n"
+        f"sys.path.insert(0, {str(PYTHON_DIR)!r})\n"
+        "try:\n"
+        "    import little_gemm\n"
+        "except ImportError as e:\n"
+        "    print('IMPORT_ERROR', e)\n"
+        "else:\n"
+        "    print('LOADED')\n"
+    )
+    r = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.startswith("IMPORT_ERROR"), r.stdout
+    assert "avx2" in r.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="uses kernel32")
+def test_import_runs_the_win32_check_before_loading_the_library():
+    child = (
+        "import sys\n"
+        "import ctypes\n"
+        "import numpy\n"
+        "class Kernel32:\n"
+        "    @staticmethod\n"
+        "    def IsProcessorFeaturePresent(feature):\n"
+        "        return 0\n"
+        "ctypes.WinDLL = lambda *a, **k: Kernel32()\n"
         f"sys.path.insert(0, {str(PYTHON_DIR)!r})\n"
         "try:\n"
         "    import little_gemm\n"

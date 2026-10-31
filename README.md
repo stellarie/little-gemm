@@ -54,8 +54,8 @@ You pack a weight once. Then each call returns `Y` as a numpy array.
 
 ## Requirements
 
-- Linux on x86-64 with AVX2, FMA, and F16C.
-- CMake and GCC 12 or newer with OpenMP 5.1.
+- Linux or Windows on x86-64 with AVX2, FMA, and F16C.
+- CMake and GCC 12 or newer with OpenMP 5.1. On Windows, use MinGW-w64 GCC with UCRT, plus Ninja.
 - `uv`, Python 3.12.
 
 ## Install (｀ω´)ゞ
@@ -75,6 +75,18 @@ uv run pytest tests -q
 ```
 
 You see `272 passed, 2 skipped`.
+
+### Build on Windows
+
+Put the MinGW-w64 `bin` directory on `PATH` for the build only.
+
+```bash
+cmake -S . -B build -G Ninja && cmake --build build
+uv run pytest tests -q
+```
+
+The library is `build/little_gemm.dll`. The build links the runtime statically, so the DLL needs only Windows system DLLs.
+Python loads it without the MinGW `bin` directory on `PATH`.
 
 ## API
 
@@ -108,12 +120,13 @@ print(np.abs(y8 - x @ w.T).max() / np.abs(x @ w.T).max())   # 0.00915...
 ```
 
 Before it loads the library, the package reads the `flags` line of `/proc/cpuinfo`. It raises `ImportError` and names each missing flag.
+On Windows it asks `IsProcessorFeaturePresent` for AVX2 and raises `ImportError` when AVX2 is absent.
 
 ## Configuration
 
 | Setting | Where | Default |
 |---|---|---|
-| `LITTLE_GEMM_LIB` | environment | `build/liblittle_gemm.so` |
+| `LITTLE_GEMM_LIB` | environment | `build/liblittle_gemm.so`, or `build/little_gemm.dll` on Windows |
 | `threads` | each call | `1` |
 
 ## Develop

@@ -54,8 +54,8 @@ little-gemm 是一個矩陣核心 C 函式庫，附帶一個小小的 Python 封
 
 ## 環境需求
 
-- 具備 AVX2、FMA 與 F16C 的 x86-64 Linux。
-- CMake，以及支援 OpenMP 5.1 的 GCC 12 或更新版本。
+- 具備 AVX2、FMA 與 F16C 的 x86-64 Linux 或 Windows。
+- CMake，以及支援 OpenMP 5.1 的 GCC 12 或更新版本。Windows 上使用帶 UCRT 的 MinGW-w64 GCC，外加 Ninja。
 - `uv`，Python 3.12。
 
 ## 安裝 (｀ω´)ゞ
@@ -75,6 +75,18 @@ uv run pytest tests -q
 ```
 
 你會看到 `272 passed, 2 skipped`。
+
+### 在 Windows 上建置
+
+只在建置時把 MinGW-w64 的 `bin` 目錄放進 `PATH`。
+
+```bash
+cmake -S . -B build -G Ninja && cmake --build build
+uv run pytest tests -q
+```
+
+函式庫檔案是 `build/little_gemm.dll`。建置以靜態方式連結執行階段，所以這個 DLL 只相依於 Windows 系統 DLL。
+`PATH` 裡沒有 MinGW 的 `bin` 目錄時，Python 也能載入它。
 
 ## API
 
@@ -108,12 +120,13 @@ print(np.abs(y8 - x @ w.T).max() / np.abs(x @ w.T).max())   # 0.00915...
 ```
 
 載入函式庫之前，套件會讀取 `/proc/cpuinfo` 的 `flags` 行。缺少旗標時，它會拋出 `ImportError` 並列出每個缺少的旗標。
+在 Windows 上，它透過 `IsProcessorFeaturePresent` 查詢 AVX2，缺少 AVX2 時會拋出 `ImportError`。
 
 ## 設定
 
 | 設定 | 位置 | 預設值 |
 |---|---|---|
-| `LITTLE_GEMM_LIB` | 環境變數 | `build/liblittle_gemm.so` |
+| `LITTLE_GEMM_LIB` | 環境變數 | `build/liblittle_gemm.so`，Windows 上是 `build/little_gemm.dll` |
 | `threads` | 每次呼叫 | `1` |
 
 ## 開發

@@ -17,7 +17,15 @@
 
 #include <stdint.h>
 
-#define LITTLE_API __attribute__((visibility("default")))
+#ifdef _WIN32
+#  ifdef LITTLE_GEMM_BUILD
+#    define LITTLE_API __declspec(dllexport)
+#  else
+#    define LITTLE_API __declspec(dllimport)
+#  endif
+#else
+#  define LITTLE_API __attribute__((visibility("default")))
+#endif
 
 #ifdef __cplusplus
 extern "C" {

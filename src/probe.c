@@ -1,13 +1,5 @@
 #include "common.h"
 
-#include <time.h>
-
-static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
-}
-
 /*
  * Peak-rate probes for the roofline. Each probe times a tight loop on every
  * thread between two barriers and reports the aggregate rate.
@@ -67,12 +59,12 @@ double little_probe_fma_gflops(int threads, int64_t iters) {
         g_sink_f = fma_loop(1000);
 #pragma omp barrier
 #pragma omp masked
-        t0 = now_s();
+        t0 = little_os_now_s();
 #pragma omp barrier
         g_sink_f = fma_loop(iters);
 #pragma omp barrier
 #pragma omp masked
-        t1 = now_s();
+        t1 = little_os_now_s();
     }
     const double flops = (double)FMA_CHAINS * 8.0 * 2.0 * (double)iters * actual;
     return t1 > t0 ? flops / (t1 - t0) / 1e9 : 0.0;
@@ -91,12 +83,12 @@ double little_probe_i8dot_gops(int threads, int64_t iters) {
         g_sink_i = i8dot_loop(1000);
 #pragma omp barrier
 #pragma omp masked
-        t0 = now_s();
+        t0 = little_os_now_s();
 #pragma omp barrier
         g_sink_i = i8dot_loop(iters);
 #pragma omp barrier
 #pragma omp masked
-        t1 = now_s();
+        t1 = little_os_now_s();
     }
     /* One maddubs covers 32 multiply-adds, which is 64 operations. */
     const double ops = (double)DOT_CHAINS * 64.0 * (double)iters * actual;
@@ -141,7 +133,7 @@ double little_probe_read_gbs(int threads, int64_t total_bytes, int64_t passes) {
         uint32_t s = read_slice(mine, per);
 #pragma omp barrier
 #pragma omp masked
-        t0 = now_s();
+        t0 = little_os_now_s();
 #pragma omp barrier
         for (int64_t p = 0; p < passes; p++) {
             __asm__ volatile("" ::: "memory");
@@ -149,7 +141,7 @@ double little_probe_read_gbs(int threads, int64_t total_bytes, int64_t passes) {
         }
 #pragma omp barrier
 #pragma omp masked
-        t1 = now_s();
+        t1 = little_os_now_s();
         g_sink_i = (int32_t)s;
     }
     little_free(buf);
@@ -165,11 +157,11 @@ double little_probe_fork_join_s(int threads, int64_t reps) {
 #pragma omp parallel num_threads(nt) if (nt > 1)
         { __asm__ volatile("" ::: "memory"); }
     }
-    t0 = now_s();
+    t0 = little_os_now_s();
     for (int64_t r = 0; r < reps; r++) {
 #pragma omp parallel num_threads(nt) if (nt > 1)
         { __asm__ volatile("" ::: "memory"); }
     }
-    t1 = now_s();
+    t1 = little_os_now_s();
     return (t1 - t0) / (double)reps;
 }

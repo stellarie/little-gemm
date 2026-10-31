@@ -1,6 +1,7 @@
 """Shared timing, CPU-time, and machine-state helpers for the benchmarks."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import platform
@@ -39,13 +40,48 @@ class CpuClock:
         return time.process_time()
 
 
-_CLOCK: CpuClock | None = None
+class WinCpuClock:
+    """Process CPU seconds summed over all threads, including spin-waiting.
+
+    Windows GetProcessTimes ticks at 15.6 ms, too coarse for 20 us kernels.
+    QueryProcessCycleTime counts cycles of all threads. Cycles are turned into
+    seconds with a rate calibrated on a single busy thread at start-up.
+    """
+
+    kind = "QueryProcessCycleTime"
+
+    def __init__(self) -> None:
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.QueryProcessCycleTime.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_ulonglong)]
+        self._k32, self._h = k32, k32.GetCurrentProcess()
+        self._v = ctypes.c_ulonglong()
+        c0, w0 = self._cycles(), time.perf_counter()
+        while time.perf_counter() - w0 < 0.4:
+            pass
+        self._rate = (self._cycles() - c0) / (time.perf_counter() - w0)
+
+    def _cycles(self) -> int:
+        self._k32.QueryProcessCycleTime(self._h, ctypes.byref(self._v))
+        return self._v.value
+
+    def now(self) -> float:
+        return self._cycles() / self._rate
+
+    @property
+    def rate_ghz(self) -> float:
+        return self._rate / 1e9
 
 
-def clock() -> CpuClock:
+_CLOCK: CpuClock | WinCpuClock | None = None
+
+
+def clock() -> CpuClock | WinCpuClock:
     global _CLOCK
     if _CLOCK is None:
-        _CLOCK = CpuClock()
+        _CLOCK = WinCpuClock() if sys.platform == "win32" else CpuClock()
     return _CLOCK
 
 
@@ -76,7 +112,7 @@ def wait_quiet(max_wait_s: float, threshold: float = 20.0) -> dict:
 
 
 def machine_info() -> dict:
-    return {
+    info = {
         "platform": platform.platform(),
         "processor": platform.processor(),
         "logical_cpus": psutil.cpu_count(logical=True),
@@ -86,6 +122,10 @@ def machine_info() -> dict:
         "numpy": np.__version__,
         "lib_threads_max": ig.lib.little_max_threads(),
     }
+    rate_ghz = getattr(clock(), "rate_ghz", None)
+    if rate_ghz is not None:
+        info["cpu_clock_rate_ghz"] = round(rate_ghz, 3)
+    return info
 
 
 def summarize(values: list[float]) -> dict:
