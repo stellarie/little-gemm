@@ -12,6 +12,7 @@ int little_max_threads(void) {
 
 void *little_alloc(size_t bytes) {
     if (bytes == 0) bytes = 64;
+    if (bytes > SIZE_MAX - 63) return NULL;
     bytes = (bytes + 63) & ~(size_t)63;
     return little_os_aligned_alloc(64, bytes);
 }
@@ -27,6 +28,7 @@ static void *g_buf = NULL;
 static size_t g_cap = 0;
 
 void *little_scratch_get(size_t bytes, int *owned) {
+    if (bytes == 0) bytes = 64;
     if (!atomic_flag_test_and_set(&g_busy)) {
         if (g_cap < bytes) {
             little_free(g_buf);

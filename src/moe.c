@@ -100,8 +100,10 @@ static void moe_gate_up(const moe_ctx *c, int64_t it) {
                     c->f, c->h};
     float gt[MOE_MBLK * MOE_TILE], ut[MOE_MBLK * MOE_TILE];
     const int64_t rows = bk.m1 - bk.m0;
-    memset(gt, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
-    memset(ut, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
+    if (fn < MOE_TILE) {
+        memset(gt, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
+        memset(ut, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
+    }
     little_range(&g, &c->xv, bk.m0, bk.m1, fe, fe + fn, gt, MOE_TILE);
     little_range(&u, &c->xv, bk.m0, bk.m1, fe, fe + fn, ut, MOE_TILE);
     for (int64_t r = 0; r < rows; r++) {
@@ -220,8 +222,7 @@ static int moe_run(int fmt, const float *x, int64_t t, int64_t h,
         off = carve(&cv, (size_t)(e + 1) * 4);
         fill = carve(&cv, (size_t)e * 4);
         c.pos2slot = carve(&cv, (size_t)slots * 4);
-        int32_t *s2p = carve(&cv, (size_t)slots * 4);
-        if (!sv) c.slot2pos = s2p;
+        if (!sv) c.slot2pos = carve(&cv, (size_t)slots * 4);
         c.blocks = carve(&cv, (size_t)max_blocks * sizeof(moe_block));
         c.xgf = quantized ? NULL : carve(&cv, (size_t)(slots * h) * 4);
         c.xgq = quantized ? carve(&cv, (size_t)(slots * c.hpa)) : NULL;
@@ -231,8 +232,7 @@ static int moe_run(int fmt, const float *x, int64_t t, int64_t h,
         c.hq = quantized ? carve(&cv, (size_t)(slots * c.fpa)) : NULL;
         c.hs = quantized ? carve(&cv, (size_t)slots * 4) : NULL;
         c.hbs = need_bs ? carve(&cv, (size_t)(slots * c.fpa / 128) * 4) : NULL;
-        float *ybs = carve(&cv, (size_t)(slots * h) * 4);
-        if (!sv) c.yb = ybs;
+        if (!sv) c.yb = carve(&cv, (size_t)(slots * h) * 4);
     }
 
     /* Stable counting sort by expert. */
@@ -322,7 +322,7 @@ typedef struct {
     int64_t gt_stride, dt_stride;
     const float *x, *gate_w, *g, *u, *yb, *dy;
     const float *wg_t, *wu_t, *wd_t;
-    const int32_t *slot2pos, *off;
+    const int32_t *slot2pos, *off, *active_e;
     float *dx, *dgate_w;
     int32_t *pos2slot;
     moe_block *blocks;
@@ -384,18 +384,27 @@ static void moe_bwd_hidden(const moe_bctx *c, int64_t it) {
     const wmat d = {LITTLE_FMT_F32, c->wd_t + bk.e * c->dt_stride, NULL, c->f, c->h};
     float dh[MOE_MBLK * MOE_TILE];
     const int64_t rows = bk.m1 - bk.m0;
-    memset(dh, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
+    if (fn < MOE_TILE)
+        memset(dh, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
     little_range(&d, &c->dybv, bk.m0, bk.m1, fe, fe + fn, dh, MOE_TILE);
-    for (int64_t r = 0; r < rows; r++) {
-        const int64_t base = (bk.m0 + r) * c->f + fe;
-        float gt[MOE_TILE] = {0}, ut[MOE_TILE] = {0};
-        float dgt[MOE_TILE], dut[MOE_TILE], ht[MOE_TILE];
-        memcpy(gt, c->g + base, (size_t)fn * sizeof(float));
-        memcpy(ut, c->u + base, (size_t)fn * sizeof(float));
-        swiglu_bwd16(gt, ut, dh + r * MOE_TILE, dgt, dut, ht);
-        memcpy(c->dg + base, dgt, (size_t)fn * sizeof(float));
-        memcpy(c->du + base, dut, (size_t)fn * sizeof(float));
-        memcpy(c->hid + base, ht, (size_t)fn * sizeof(float));
+    if (fn == MOE_TILE) {
+        for (int64_t r = 0; r < rows; r++) {
+            const int64_t base = (bk.m0 + r) * c->f + fe;
+            swiglu_bwd16(c->g + base, c->u + base, dh + r * MOE_TILE,
+                         c->dg + base, c->du + base, c->hid + base);
+        }
+    } else {
+        for (int64_t r = 0; r < rows; r++) {
+            const int64_t base = (bk.m0 + r) * c->f + fe;
+            float gt[MOE_TILE] = {0}, ut[MOE_TILE] = {0};
+            float dgt[MOE_TILE], dut[MOE_TILE], ht[MOE_TILE];
+            memcpy(gt, c->g + base, (size_t)fn * sizeof(float));
+            memcpy(ut, c->u + base, (size_t)fn * sizeof(float));
+            swiglu_bwd16(gt, ut, dh + r * MOE_TILE, dgt, dut, ht);
+            memcpy(c->dg + base, dgt, (size_t)fn * sizeof(float));
+            memcpy(c->du + base, dut, (size_t)fn * sizeof(float));
+            memcpy(c->hid + base, ht, (size_t)fn * sizeof(float));
+        }
     }
 }
 
@@ -408,8 +417,10 @@ static void moe_bwd_input(const moe_bctx *c, int64_t it) {
     const wmat wu = {LITTLE_FMT_F32, c->wu_t + bk.e * c->gt_stride, NULL, c->h, c->f};
     float ta[MOE_MBLK * MOE_TILE], tb[MOE_MBLK * MOE_TILE];
     const int64_t rows = bk.m1 - bk.m0;
-    memset(ta, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
-    memset(tb, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
+    if (nn < MOE_TILE) {
+        memset(ta, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
+        memset(tb, 0, (size_t)(rows * MOE_TILE) * sizeof(float));
+    }
     little_range(&wg, &c->dgv, bk.m0, bk.m1, n0, n0 + nn, ta, MOE_TILE);
     little_range(&wu, &c->duv, bk.m0, bk.m1, n0, n0 + nn, tb, MOE_TILE);
     for (int64_t r = 0; r < rows; r++) {
@@ -498,14 +509,13 @@ static void moe_outer_dispatch(int mr, const float *a, int64_t lda,
     }
 }
 
-/* Phase E: one tile of dW[e] = A^T B over the rows of expert e.
- * An empty expert writes zeros. */
+/* Phase E: one tile of dW[e] = A^T B over the rows of an active expert e. */
 static void moe_bwd_weight(const moe_bctx *c, const float *a, int64_t lda,
                            const float *b, int64_t ldb, int64_t nr, int64_t nc,
                            float *dw, int64_t it) {
     const int64_t nrt = ceil_div_i64(nr, MOE_MR);
     const int64_t ncp = ceil_div_i64(nc, MOE_TILE);
-    const int64_t e = it / (nrt * ncp);
+    const int64_t e = c->active_e[it / (nrt * ncp)];
     const int64_t rt = it % (nrt * ncp) / ncp;
     const int64_t r0 = rt * MOE_MR;
     const int64_t c0 = it % ncp * MOE_TILE;
@@ -549,7 +559,7 @@ int little_moe_grouped_bwd(const float *x, int64_t t, int64_t h, int64_t f,
     carver cv = {NULL, 0};
     void *buf = NULL;
     int owned = 0;
-    int32_t *cnt = NULL, *off = NULL;
+    int32_t *cnt = NULL, *off = NULL, *fill = NULL, *active_e = NULL;
     for (int pass = 0; pass < 2; pass++) {
         if (pass == 1) {
             buf = little_scratch_get(cv.off, &owned);
@@ -559,6 +569,8 @@ int little_moe_grouped_bwd(const float *x, int64_t t, int64_t h, int64_t f,
         }
         cnt = carve(&cv, (size_t)e * 4);
         off = carve(&cv, (size_t)(e + 1) * 4);
+        fill = carve(&cv, (size_t)e * 4);
+        active_e = carve(&cv, (size_t)e * 4);
         c.pos2slot = carve(&cv, (size_t)slots * 4);
         c.blocks = carve(&cv, (size_t)max_blocks * sizeof(moe_block));
         c.xg = carve(&cv, (size_t)(slots * h) * 4);
@@ -575,32 +587,45 @@ int little_moe_grouped_bwd(const float *x, int64_t t, int64_t h, int64_t f,
     for (int64_t s = 0; s < slots; s++) cnt[expert_idx[s]]++;
     off[0] = 0;
     for (int64_t i = 0; i < e; i++) off[i + 1] = off[i] + cnt[i];
-    for (int64_t p = 0; p < slots; p++) c.pos2slot[p] = -1;
+    for (int64_t i = 0; i < e; i++) fill[i] = off[i];
     int bad = 0;
     for (int64_t s = 0; s < slots && !bad; s++) {
-        const int32_t p = slot2pos[s];
         const int32_t ex = expert_idx[s];
-        bad = p < off[ex] || p >= off[ex + 1] || c.pos2slot[p] >= 0;
-        if (!bad) c.pos2slot[p] = (int32_t)s;
+        const int32_t expected = fill[ex]++;
+        if (slot2pos[s] != expected) {
+            bad = 1;
+        } else {
+            c.pos2slot[expected] = (int32_t)s;
+        }
     }
     if (bad) {
         little_scratch_put(buf, owned);
         return -1;
     }
-    for (int64_t i = 0; i < e; i++)
-        for (int64_t m0 = off[i]; m0 < off[i + 1]; m0 += MOE_MBLK) {
-            c.blocks[c.nblk].e = i;
-            c.blocks[c.nblk].m0 = m0;
-            c.blocks[c.nblk].m1 = min_i64(off[i + 1], m0 + MOE_MBLK);
-            c.nblk++;
+    int64_t n_active = 0;
+    for (int64_t i = 0; i < e; i++) {
+        if (off[i] < off[i + 1]) {
+            active_e[n_active++] = (int32_t)i;
+            for (int64_t m0 = off[i]; m0 < off[i + 1]; m0 += MOE_MBLK) {
+                c.blocks[c.nblk].e = i;
+                c.blocks[c.nblk].m0 = m0;
+                c.blocks[c.nblk].m1 = min_i64(off[i + 1], m0 + MOE_MBLK);
+                c.nblk++;
+            }
+        } else {
+            memset(dwg + i * f * h, 0, (size_t)(f * h) * sizeof(float));
+            memset(dwu + i * f * h, 0, (size_t)(f * h) * sizeof(float));
+            memset(dwd + i * h * f, 0, (size_t)(h * f) * sizeof(float));
         }
+    }
+    c.active_e = active_e;
     c.dybv = (act_view){c.dyb, NULL, NULL, NULL, h, NULL};
     c.dgv = (act_view){c.dg, NULL, NULL, NULL, f, NULL};
     c.duv = (act_view){c.du, NULL, NULL, NULL, f, NULL};
     const int64_t n_hid = c.nblk * c.nft;
     const int64_t n_in = c.nblk * c.nht;
-    const int64_t n_wgu = e * ceil_div_i64(f, MOE_MR) * c.nht;
-    const int64_t n_wd = e * ceil_div_i64(h, MOE_MR) * c.nft;
+    const int64_t n_wgu = n_active * ceil_div_i64(f, MOE_MR) * c.nht;
+    const int64_t n_wd = n_active * ceil_div_i64(h, MOE_MR) * c.nft;
 
     if (nt == 1) {
         for (int64_t p = 0; p < slots; p++) moe_bwd_gather(&c, p);

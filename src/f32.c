@@ -2,9 +2,8 @@
 
 #define F32_NR 16
 #define F32_MR 6
-/* K chunk. Chunking below 1024 doubled the time at K=683 (measured): every
- * chunk after the first re-reads and re-adds the C tile. */
-#define F32_KC 1024
+/* K chunk: 16 * 512 * 4 = 32 KB so one B-panel fits in 32 KB L1d. */
+#define F32_KC 512
 #define F32_MB 96
 
 int64_t little_f32_packed_floats(int64_t n, int64_t k) {
@@ -56,13 +55,19 @@ static void f32_pack_panel(const float *w, int64_t n, int64_t k, int64_t p, floa
     }
 }
 
+static int clamp_work_threads(int threads, int64_t work) {
+    int nt = clamp_threads(threads);
+    if (work <= 1) return 1;
+    return (int64_t)nt > work ? (int)work : nt;
+}
+
 void little_f32_pack(const float *w, int64_t n, int64_t k, float *out) {
     little_f32_pack_mt(w, n, k, out, 1);
 }
 
 void little_f32_pack_mt(const float *w, int64_t n, int64_t k, float *out, int threads) {
     const int64_t np = ceil_div_i64(n, F32_NR);
-    const int nt = threads > (int)np ? (int)np : clamp_threads(threads);
+    const int nt = clamp_work_threads(threads, np);
 #pragma omp parallel for num_threads(nt) schedule(static) if (nt > 1)
     for (int64_t p = 0; p < np; p++) f32_pack_panel(w, n, k, p, out + p * F32_NR * k);
 }
@@ -70,7 +75,7 @@ void little_f32_pack_mt(const float *w, int64_t n, int64_t k, float *out, int th
 /* Packs w.T. The source is [k][n], so each panel row is a contiguous slice. */
 void little_f32_pack_t(const float *w, int64_t k, int64_t n, float *out, int threads) {
     const int64_t np = ceil_div_i64(n, F32_NR);
-    const int nt = threads > (int)np ? (int)np : clamp_threads(threads);
+    const int nt = clamp_work_threads(threads, np);
 #pragma omp parallel for num_threads(nt) schedule(static) if (nt > 1)
     for (int64_t p = 0; p < np; p++) {
         float *dst = out + p * F32_NR * k;
@@ -92,7 +97,7 @@ void little_f32_pack_t(const float *w, int64_t k, int64_t n, float *out, int thr
 void little_f32_transpose(const float *src, int64_t rows, int64_t cols, float *dst,
                           int threads) {
     const int64_t nrb = ceil_div_i64(rows, 8);
-    const int nt = threads > (int)nrb ? (int)nrb : clamp_threads(threads);
+    const int nt = clamp_work_threads(threads, nrb);
 #pragma omp parallel for num_threads(nt) schedule(static) if (nt > 1)
     for (int64_t rb = 0; rb < nrb; rb++) {
         const int64_t r0 = rb * 8;
@@ -113,8 +118,21 @@ void little_f32_unpack(const float *packed, int64_t n, int64_t k, float *w) {
     }
 }
 
-/* mr x 16 microkernel. `accum` adds to C so K can run in chunks. */
-INLINE void f32_ukr(int mr, const float *a, int64_t lda, const float *bp,
+/* Pack [mb0, mb1) x [kc0, kc0 + kc) of A into k-major mr-row micro-panels. */
+static void f32_pack_a(const float *a, int64_t lda, int64_t m0, int64_t m1,
+                       int64_t kc0, int64_t kc, float *ap) {
+    for (int64_t m = m0; m < m1; m += F32_MR) {
+        const int mr = (int)min_i64(F32_MR, m1 - m);
+        float *dst = ap + (m - m0) * kc;
+        for (int64_t k = 0; k < kc; k++) {
+            for (int i = 0; i < mr; i++)
+                dst[k * mr + i] = a[(m + i) * lda + kc0 + k];
+        }
+    }
+}
+
+/* mr x 16 microkernel. `ap` is k-major [kc][mr]. `accum` adds to C so K can run in chunks. */
+INLINE void f32_ukr(int mr, const float *ap, const float *bp,
                     int64_t kc, float *c, int64_t ldc, int accum, int ncols) {
     __m256 acc0[F32_MR], acc1[F32_MR];
 #pragma GCC unroll 6
@@ -125,9 +143,10 @@ INLINE void f32_ukr(int mr, const float *a, int64_t lda, const float *bp,
     for (int64_t k = 0; k < kc; k++) {
         __m256 b0 = _mm256_loadu_ps(bp + k * F32_NR);
         __m256 b1 = _mm256_loadu_ps(bp + k * F32_NR + 8);
+        const float *ak = ap + k * mr;
 #pragma GCC unroll 6
         for (int i = 0; i < mr; i++) {
-            __m256 av = _mm256_broadcast_ss(a + i * lda + k);
+            __m256 av = _mm256_broadcast_ss(ak + i);
             acc0[i] = _mm256_fmadd_ps(av, b0, acc0[i]);
             acc1[i] = _mm256_fmadd_ps(av, b1, acc1[i]);
         }
@@ -153,16 +172,16 @@ INLINE void f32_ukr(int mr, const float *a, int64_t lda, const float *bp,
     }
 }
 
-static void f32_ukr_dispatch(int mr, const float *a, int64_t lda,
-                             const float *bp, int64_t kc, float *c,
-                             int64_t ldc, int accum, int ncols) {
+static void f32_ukr_dispatch(int mr, const float *ap, const float *bp,
+                             int64_t kc, float *c, int64_t ldc, int accum,
+                             int ncols) {
     switch (mr) {
-    case 1: f32_ukr(1, a, lda, bp, kc, c, ldc, accum, ncols); break;
-    case 2: f32_ukr(2, a, lda, bp, kc, c, ldc, accum, ncols); break;
-    case 3: f32_ukr(3, a, lda, bp, kc, c, ldc, accum, ncols); break;
-    case 4: f32_ukr(4, a, lda, bp, kc, c, ldc, accum, ncols); break;
-    case 5: f32_ukr(5, a, lda, bp, kc, c, ldc, accum, ncols); break;
-    default: f32_ukr(6, a, lda, bp, kc, c, ldc, accum, ncols); break;
+    case 1: f32_ukr(1, ap, bp, kc, c, ldc, accum, ncols); break;
+    case 2: f32_ukr(2, ap, bp, kc, c, ldc, accum, ncols); break;
+    case 3: f32_ukr(3, ap, bp, kc, c, ldc, accum, ncols); break;
+    case 4: f32_ukr(4, ap, bp, kc, c, ldc, accum, ncols); break;
+    case 5: f32_ukr(5, ap, bp, kc, c, ldc, accum, ncols); break;
+    default: f32_ukr(6, ap, bp, kc, c, ldc, accum, ncols); break;
     }
 }
 
@@ -215,17 +234,22 @@ void little_range_f32(const wmat *w, const act_view *a, int64_t m0, int64_t m1,
         }
         return;
     }
-    /* K chunk outermost: one A block stays in L2 while every panel reads it. */
-    for (int64_t kc0 = 0; kc0 < k; kc0 += F32_KC) {
-        int64_t kc = min_i64(F32_KC, k - kc0);
-        for (int64_t p = n0 / F32_NR; p * F32_NR < n1; p++) {
-            int ncols = (int)min_i64(F32_NR, n1 - p * F32_NR);
-            const float *bp = wp + p * F32_NR * k + kc0 * F32_NR;
-            float *yp = y + (p * F32_NR - n0);
-            for (int64_t m = m0; m < m1; m += F32_MR) {
-                int mr = (int)min_i64(F32_MR, m1 - m);
-                f32_ukr_dispatch(mr, a->xf + m * a->ld + kc0, a->ld, bp, kc,
-                                 yp + (m - m0) * ldy, ldy, kc0 > 0, ncols);
+    /* K chunk outermost: one packed A block stays in L2 while every panel reads it. */
+    float ap[F32_MB * F32_KC] __attribute__((aligned(64)));
+    for (int64_t mb0 = m0; mb0 < m1; mb0 += F32_MB) {
+        const int64_t mb1 = min_i64(m1, mb0 + F32_MB);
+        for (int64_t kc0 = 0; kc0 < k; kc0 += F32_KC) {
+            const int64_t kc = min_i64(F32_KC, k - kc0);
+            f32_pack_a(a->xf, a->ld, mb0, mb1, kc0, kc, ap);
+            for (int64_t p = n0 / F32_NR; p * F32_NR < n1; p++) {
+                int ncols = (int)min_i64(F32_NR, n1 - p * F32_NR);
+                const float *bp = wp + p * F32_NR * k + kc0 * F32_NR;
+                float *yp = y + (p * F32_NR - n0);
+                for (int64_t m = mb0; m < mb1; m += F32_MR) {
+                    int mr = (int)min_i64(F32_MR, mb1 - m);
+                    f32_ukr_dispatch(mr, ap + (m - mb0) * kc, bp, kc,
+                                     yp + (m - m0) * ldy, ldy, kc0 > 0, ncols);
+                }
             }
         }
     }

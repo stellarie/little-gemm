@@ -56,12 +56,16 @@ double little_probe_fma_gflops(int threads, int64_t iters) {
 #pragma omp single
         actual = omp_get_num_threads();
 #endif
-        g_sink_f = fma_loop(1000);
+        float warm = fma_loop(1000);
+#pragma omp masked
+        g_sink_f = warm;
 #pragma omp barrier
 #pragma omp masked
         t0 = little_os_now_s();
 #pragma omp barrier
-        g_sink_f = fma_loop(iters);
+        float res = fma_loop(iters);
+#pragma omp masked
+        g_sink_f = res;
 #pragma omp barrier
 #pragma omp masked
         t1 = little_os_now_s();
@@ -80,12 +84,16 @@ double little_probe_i8dot_gops(int threads, int64_t iters) {
 #pragma omp single
         actual = omp_get_num_threads();
 #endif
-        g_sink_i = i8dot_loop(1000);
+        int32_t warm = i8dot_loop(1000);
+#pragma omp masked
+        g_sink_i = warm;
 #pragma omp barrier
 #pragma omp masked
         t0 = little_os_now_s();
 #pragma omp barrier
-        g_sink_i = i8dot_loop(iters);
+        int32_t res = i8dot_loop(iters);
+#pragma omp masked
+        g_sink_i = res;
 #pragma omp barrier
 #pragma omp masked
         t1 = little_os_now_s();
@@ -113,9 +121,10 @@ __attribute__((noipa)) static uint32_t read_slice(const char *p, size_t bytes) {
 }
 
 double little_probe_read_gbs(int threads, int64_t total_bytes, int64_t passes) {
+    if (total_bytes <= 0 || passes <= 0) return 0.0;
     const int nt = clamp_threads(threads);
     const size_t per = ((size_t)total_bytes / (size_t)nt) & ~(size_t)255;
-    if (per == 0 || passes <= 0) return 0.0;
+    if (per == 0) return 0.0;
     char *buf = (char *)little_alloc(per * (size_t)nt);
     if (!buf) return 0.0;
     double t0 = 0.0, t1 = 0.0;
@@ -141,8 +150,10 @@ double little_probe_read_gbs(int threads, int64_t total_bytes, int64_t passes) {
         }
 #pragma omp barrier
 #pragma omp masked
-        t1 = little_os_now_s();
-        g_sink_i = (int32_t)s;
+        {
+            t1 = little_os_now_s();
+            g_sink_i = (int32_t)s;
+        }
     }
     little_free(buf);
     const double bytes = (double)per * actual * (double)passes;

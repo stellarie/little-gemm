@@ -29,17 +29,25 @@ add_library(little_gemm SHARED
 
 target_include_directories(little_gemm PUBLIC include)
 # Zen 3 has AVX2, FMA and F16C. It has no AVX-512 and no AVX-VNNI.
-target_compile_options(little_gemm PRIVATE
-  -O3 -mavx2 -mfma -mf16c -Wall -Wextra -Werror)
+if(MSVC)
+  target_compile_options(little_gemm PRIVATE /O2 /arch:AVX2 /W4 /WX)
+else()
+  target_compile_options(little_gemm PRIVATE
+    -O3 -mavx2 -mfma -mf16c -Wall -Wextra -Werror)
+endif()
 
 if(WIN32)
   target_compile_definitions(little_gemm PRIVATE LITTLE_GEMM_BUILD)
-  # OpenMP::OpenMP_C links libgomp.dll.a, which
-  # defeats -static. Pass the flag instead.
-  target_compile_options(little_gemm PRIVATE ${OpenMP_C_FLAGS})
-  # Static runtime: Python loads the DLL
-  # without the MinGW bin directory.
-  target_link_options(little_gemm PRIVATE ${OpenMP_C_FLAGS} -static)
+  if(MSVC)
+    target_link_libraries(little_gemm PRIVATE OpenMP::OpenMP_C)
+  else()
+    # OpenMP::OpenMP_C links libgomp.dll.a, which
+    # defeats -static. Pass the flag instead.
+    target_compile_options(little_gemm PRIVATE ${OpenMP_C_FLAGS})
+    # Static runtime: Python loads the DLL
+    # without the MinGW bin directory.
+    target_link_options(little_gemm PRIVATE ${OpenMP_C_FLAGS} -static)
+  endif()
   set_target_properties(little_gemm PROPERTIES PREFIX "")
 else()
   target_link_libraries(little_gemm PRIVATE OpenMP::OpenMP_C)

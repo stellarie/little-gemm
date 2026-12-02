@@ -132,6 +132,7 @@ void little_q8_quantize(const float *w, int64_t n, int64_t k, int pow2_scale,
                 float mant = frexpf(d, &e); /* d = mant * 2^e, mant in [0.5,1) */
                 d = ldexpf(1.0f, mant == 0.5f ? e - 1 : e);
             }
+            if (d > 65504.0f) d = 65504.0f;
             const uint16_t d16 = f32_to_fp16(d);
             d = fp16_to_f32(d16);
             ws[r * nb + b] = d16;
@@ -161,6 +162,7 @@ void little_t2_quantize(const float *w, int64_t n, int64_t k, int8_t *tern,
             double sum = 0.0;
             for (int64_t i = k0; i < k1; i++) sum += fabs((double)w[r * k + i]);
             float d = k1 > k0 ? (float)(sum / (double)(k1 - k0)) : 0.0f;
+            if (d > 65504.0f) d = 65504.0f;
             const uint16_t d16 = f32_to_fp16(d);
             d = fp16_to_f32(d16);
             ws[r * nb + b] = d16;

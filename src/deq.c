@@ -22,19 +22,53 @@ INLINE void deq_q8_chunk(const int8_t *wq, const uint16_t *ws, int64_t k0,
     }
 }
 
+INLINE void deq_t2_store32(__m256i v, __m256 dv, float *out) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    _mm256_storeu_ps(out,      _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), dv));
+    _mm256_storeu_ps(out + 8,  _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), dv));
+    _mm256_storeu_ps(out + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), dv));
+    _mm256_storeu_ps(out + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), dv));
+}
+
 INLINE void deq_t2_chunk(const uint8_t *wp, const uint16_t *ws, int64_t k0,
                          int64_t len, float *out) {
     /* k0 is a multiple of 128, so the chunk covers whole blocks. */
+    const __m256i mask = _mm256_set1_epi8(3);
+    const __m256i one = _mm256_set1_epi8(1);
     for (int64_t i = 0; i < len; i += 128) {
         const int64_t b = (k0 + i) / 128;
-        const float d = fp16_to_f32(ws[b]);
-        const uint8_t *src = wp + b * 32;
-        for (int j = 0; j < 32; j++) {
-            unsigned byte = src[j];
-            for (int s = 0; s < 4; s++)
-                out[i + j + 32 * s] = (float)((int)((byte >> (2 * s)) & 3) - 1) * d;
-        }
+        const __m256 dv = _mm256_set1_ps(fp16_to_f32(ws[b]));
+        const __m256i raw = _mm256_loadu_si256((const __m256i *)(wp + b * 32));
+        deq_t2_store32(_mm256_sub_epi8(_mm256_and_si256(raw, mask), one), dv, out + i);
+        deq_t2_store32(_mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(raw, 2), mask), one), dv, out + i + 32);
+        deq_t2_store32(_mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(raw, 4), mask), one), dv, out + i + 64);
+        deq_t2_store32(_mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(raw, 6), mask), one), dv, out + i + 96);
     }
+}
+
+/* 8x8 transpose of row vectors, in place. */
+INLINE void deq_tr8(__m256 r[8]) {
+    __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]), t1 = _mm256_unpackhi_ps(r[0], r[1]);
+    __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]), t3 = _mm256_unpackhi_ps(r[2], r[3]);
+    __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]), t5 = _mm256_unpackhi_ps(r[4], r[5]);
+    __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]), t7 = _mm256_unpackhi_ps(r[6], r[7]);
+    __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+    __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+    __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+    __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+    r[0] = _mm256_permute2f128_ps(s0, s4, 0x20);
+    r[1] = _mm256_permute2f128_ps(s1, s5, 0x20);
+    r[2] = _mm256_permute2f128_ps(s2, s6, 0x20);
+    r[3] = _mm256_permute2f128_ps(s3, s7, 0x20);
+    r[4] = _mm256_permute2f128_ps(s0, s4, 0x31);
+    r[5] = _mm256_permute2f128_ps(s1, s5, 0x31);
+    r[6] = _mm256_permute2f128_ps(s2, s6, 0x31);
+    r[7] = _mm256_permute2f128_ps(s3, s7, 0x31);
 }
 
 typedef struct {
@@ -45,25 +79,37 @@ typedef struct {
     float *panels;
 } deq_ctx;
 
-/* Fills one 16-column panel. Strided stores stay inside a 16 KB panel. */
+/* Fills one 16-column panel, transposing 8 rows at a time. */
 static void deq_panel(const deq_ctx *c, int64_t p) {
     float *dst = c->panels + p * 16 * c->k;
-    float row[DEQ_CHUNK];
-    for (int j = 0; j < 16; j++) {
-        const int64_t r = p * 16 + j;
+    float rows[8][DEQ_CHUNK];
+    for (int g = 0; g < 2; g++) {
+        const int64_t r0 = p * 16 + g * 8;
         for (int64_t k0 = 0; k0 < c->k; k0 += DEQ_CHUNK) {
             const int64_t len = min_i64(DEQ_CHUNK, c->k - k0);
-            if (r >= c->n) {
-                for (int64_t i = 0; i < len; i++) dst[(k0 + i) * 16 + j] = 0.0f;
-                continue;
+            for (int j = 0; j < 8; j++) {
+                const int64_t r = r0 + j;
+                if (r >= c->n) {
+                    memset(rows[j], 0, (size_t)len * sizeof(float));
+                } else if (c->fmt == LITTLE_FMT_Q8) {
+                    deq_q8_chunk((const int8_t *)c->wd + r * c->kp, c->ws + r * c->nb,
+                                 k0, round_up_i64(len, 32), rows[j]);
+                } else {
+                    deq_t2_chunk((const uint8_t *)c->wd + r * c->nb * 32,
+                                 c->ws + r * c->nb, k0, round_up_i64(len, 128), rows[j]);
+                }
             }
-            if (c->fmt == LITTLE_FMT_Q8)
-                deq_q8_chunk((const int8_t *)c->wd + r * c->kp, c->ws + r * c->nb,
-                             k0, round_up_i64(len, 32), row);
-            else
-                deq_t2_chunk((const uint8_t *)c->wd + r * c->nb * 32,
-                             c->ws + r * c->nb, k0, round_up_i64(len, 128), row);
-            for (int64_t i = 0; i < len; i++) dst[(k0 + i) * 16 + j] = row[i];
+            int64_t i = 0;
+            for (; i + 8 <= len; i += 8) {
+                __m256 v[8];
+                for (int j = 0; j < 8; j++) v[j] = _mm256_loadu_ps(rows[j] + i);
+                deq_tr8(v);
+                for (int j = 0; j < 8; j++)
+                    _mm256_storeu_ps(dst + (k0 + i + j) * 16 + g * 8, v[j]);
+            }
+            for (; i < len; i++)
+                for (int j = 0; j < 8; j++)
+                    dst[(k0 + i) * 16 + g * 8 + j] = rows[j][i];
         }
     }
 }

@@ -188,10 +188,33 @@ def aligned_copy(a: np.ndarray, align: int = 64) -> np.ndarray:
     return out
 
 
-def _f32c(a) -> np.ndarray:
+def _f32c(a, ndim: int | None = None, name: str = "array") -> np.ndarray:
     a = np.asarray(a)
     if a.dtype != np.float32:
-        raise TypeError(f"expected float32, got {a.dtype}")
+        raise TypeError(f"{name}: expected float32, got {a.dtype}")
+    if ndim is not None and a.ndim != ndim:
+        raise ValueError(f"{name}: expected {ndim}D array, got {a.ndim}D")
+    return np.ascontiguousarray(a)
+
+
+def _check_c(
+    a,
+    dtype,
+    ndim: int | None = None,
+    shape: tuple[int, ...] | None = None,
+    min_size: int | None = None,
+    name: str = "array",
+) -> np.ndarray:
+    a = np.asarray(a)
+    want = np.dtype(dtype)
+    if a.dtype != want:
+        raise TypeError(f"{name}: expected {want}, got {a.dtype}")
+    if ndim is not None and a.ndim != ndim:
+        raise ValueError(f"{name}: expected {ndim}D array, got {a.ndim}D")
+    if shape is not None and a.shape != shape:
+        raise ValueError(f"{name}: expected shape {shape}, got {a.shape}")
+    if min_size is not None and a.size < min_size:
+        raise ValueError(f"{name}: expected at least {min_size} elements, got {a.size}")
     return np.ascontiguousarray(a)
 
 
@@ -207,7 +230,7 @@ def round_up(x: int, m: int) -> int:
 # ---- f32 -------------------------------------------------------------------
 
 def f32_pack(w: np.ndarray, threads: int = 1) -> np.ndarray:
-    w = _f32c(w)
+    w = _f32c(w, ndim=2, name="w")
     n, k = w.shape
     out = aligned_empty(lib.little_f32_packed_floats(n, k), np.float32)
     lib.little_f32_pack_mt(ptr(w), n, k, ptr(out), threads)
@@ -216,7 +239,7 @@ def f32_pack(w: np.ndarray, threads: int = 1) -> np.ndarray:
 
 def f32_pack_t(w: np.ndarray, threads: int = 1) -> np.ndarray:
     """Pack ``w.T`` for ``f32_gemm`` without materialising the transpose."""
-    w = _f32c(w)
+    w = _f32c(w, ndim=2, name="w")
     k, n = w.shape
     out = aligned_empty(lib.little_f32_packed_floats(n, k), np.float32)
     lib.little_f32_pack_t(ptr(w), k, n, ptr(out), threads)
@@ -225,7 +248,7 @@ def f32_pack_t(w: np.ndarray, threads: int = 1) -> np.ndarray:
 
 def f32_transpose(a: np.ndarray, threads: int = 1) -> np.ndarray:
     """``a.T`` as a C-contiguous array."""
-    a = _f32c(a)
+    a = _f32c(a, ndim=2, name="a")
     rows, cols = a.shape
     out = np.empty((cols, rows), dtype=np.float32)
     lib.little_f32_transpose(ptr(a), rows, cols, ptr(out), threads)
@@ -233,14 +256,20 @@ def f32_transpose(a: np.ndarray, threads: int = 1) -> np.ndarray:
 
 
 def f32_unpack(packed: np.ndarray, n: int, k: int) -> np.ndarray:
+    packed = _check_c(
+        packed, np.float32, min_size=lib.little_f32_packed_floats(n, k), name="packed"
+    )
     out = np.empty((n, k), dtype=np.float32)
     lib.little_f32_unpack(ptr(packed), n, k, ptr(out))
     return out
 
 
 def f32_gemm(x: np.ndarray, packed: np.ndarray, n: int, threads: int = 1) -> np.ndarray:
-    x = _f32c(x)
+    x = _f32c(x, ndim=2, name="x")
     m, k = x.shape
+    packed = _check_c(
+        packed, np.float32, min_size=lib.little_f32_packed_floats(n, k), name="packed"
+    )
     y = np.empty((m, n), dtype=np.float32)
     _check(lib.little_f32_gemm(ptr(x), m, ptr(packed), n, k, ptr(y), threads), "f32_gemm")
     return y
@@ -249,7 +278,7 @@ def f32_gemm(x: np.ndarray, packed: np.ndarray, n: int, threads: int = 1) -> np.
 # ---- activation quantization ----------------------------------------------
 
 def act_quantize(x: np.ndarray, threads: int = 1):
-    x = _f32c(x)
+    x = _f32c(x, ndim=2, name="x")
     m, k = x.shape
     kp = lib.little_act_kp(k)
     xq = np.empty((m, kp), dtype=np.int8)
@@ -261,7 +290,7 @@ def act_quantize(x: np.ndarray, threads: int = 1):
 
 def act_quantize_blk(x: np.ndarray, threads: int = 1):
     """One scale per 128 columns. Returns (xq [M,kp] int8, xs [M,kp/128] fp32)."""
-    x = _f32c(x)
+    x = _f32c(x, ndim=2, name="x")
     m, k = x.shape
     kp = lib.little_act_kp(k)
     xq = np.empty((m, kp), dtype=np.int8)
@@ -273,7 +302,7 @@ def act_quantize_blk(x: np.ndarray, threads: int = 1):
 # ---- q8 --------------------------------------------------------------------
 
 def q8_quantize(w: np.ndarray, pow2_scale: bool = False):
-    w = _f32c(w)
+    w = _f32c(w, ndim=2, name="w")
     n, k = w.shape
     kp = lib.little_q8_kp(k)
     wq = aligned_empty((n, kp), np.int8)
@@ -287,9 +316,16 @@ def q8_gemm(x, wq, ws, k: int, threads: int = 1, deq: bool = False,
     """``act`` picks the activation scales: "row" or "blk". ``deq`` ignores it."""
     if act not in ("row", "blk"):
         raise ValueError(f"act must be 'row' or 'blk', got {act!r}")
-    x = _f32c(x)
+    x = _f32c(x, ndim=2, name="x")
     m = x.shape[0]
+    if x.shape[1] != k:
+        raise ValueError(f"x: expected shape ({m}, {k}), got {x.shape}")
+    kp = lib.little_q8_kp(k)
+    wq = _check_c(wq, np.int8, ndim=2, name="wq")
     n = wq.shape[0]
+    if wq.shape[1] != kp:
+        raise ValueError(f"wq: expected shape ({n}, {kp}), got {wq.shape}")
+    ws = _check_c(ws, np.uint16, shape=(n, kp // Q8_BLOCK), name="ws")
     y = np.empty((m, n), dtype=np.float32)
     if deq:
         fn = lib.little_q8_gemm_deq
@@ -303,7 +339,7 @@ def q8_gemm(x, wq, ws, k: int, threads: int = 1, deq: bool = False,
 
 def t2_quantize(w: np.ndarray):
     """Absmean ternary quantizer. Returns (tern int8 [N,K], scales uint16)."""
-    w = _f32c(w)
+    w = _f32c(w, ndim=2, name="w")
     n, k = w.shape
     nb = lib.little_t2_kp(k) // T2_BLOCK
     tern = np.empty((n, k), dtype=np.int8)
@@ -314,6 +350,8 @@ def t2_quantize(w: np.ndarray):
 
 def t2_pack(tern: np.ndarray) -> np.ndarray:
     tern = np.ascontiguousarray(tern, dtype=np.int8)
+    if tern.ndim != 2:
+        raise ValueError(f"tern: expected 2D array, got {tern.ndim}D")
     n, k = tern.shape
     packed = aligned_empty((n, lib.little_t2_kp(k) // 4), np.uint8)
     lib.little_t2_pack(ptr(tern), n, k, ptr(packed))
@@ -321,16 +359,27 @@ def t2_pack(tern: np.ndarray) -> np.ndarray:
 
 
 def t2_unpack(packed: np.ndarray, k: int) -> np.ndarray:
+    packed = _check_c(packed, np.uint8, ndim=2, name="packed")
     n = packed.shape[0]
+    want_cols = lib.little_t2_kp(k) // 4
+    if packed.shape[1] != want_cols:
+        raise ValueError(f"packed: expected shape ({n}, {want_cols}), got {packed.shape}")
     tern = np.empty((n, k), dtype=np.int8)
     lib.little_t2_unpack(ptr(packed), n, k, ptr(tern))
     return tern
 
 
 def t2_gemm(x, packed, ws, k: int, threads: int = 1, deq: bool = False) -> np.ndarray:
-    x = _f32c(x)
+    x = _f32c(x, ndim=2, name="x")
     m = x.shape[0]
+    if x.shape[1] != k:
+        raise ValueError(f"x: expected shape ({m}, {k}), got {x.shape}")
+    kp = lib.little_t2_kp(k)
+    packed = _check_c(packed, np.uint8, ndim=2, name="packed")
     n = packed.shape[0]
+    if packed.shape[1] != kp // 4:
+        raise ValueError(f"packed: expected shape ({n}, {kp // 4}), got {packed.shape}")
+    ws = _check_c(ws, np.uint16, shape=(n, kp // T2_BLOCK), name="ws")
     y = np.empty((m, n), dtype=np.float32)
     fn = lib.little_t2_gemm_deq if deq else lib.little_t2_gemm
     _check(fn(ptr(x), m, ptr(packed), ptr(ws), n, k, ptr(y), threads), "t2_gemm")
@@ -344,30 +393,49 @@ def moe_pack(fmt: int, w_gate: np.ndarray, w_up: np.ndarray, w_down: np.ndarray,
     """Pack stacked expert weights. Shapes: gate/up [E,F,H], down [E,H,F]."""
     out = {"fmt": fmt}
     for name, w in (("g", w_gate), ("u", w_up), ("d", w_down)):
-        w = _f32c(w)
-        data, scales = [], []
-        for e in range(w.shape[0]):
-            if fmt == FMT_F32:
-                data.append(f32_pack(w[e]))
-            elif fmt == FMT_Q8:
-                q, s = q8_quantize(w[e], pow2_scale)
-                data.append(q.reshape(-1)); scales.append(s.reshape(-1))
-            else:
-                t, s = t2_quantize(w[e])
-                data.append(t2_pack(t).reshape(-1)); scales.append(s.reshape(-1))
-        out[name] = aligned_copy(np.stack(data))
-        out[name + "_s"] = aligned_copy(np.stack(scales)) if scales else None
+        w = _f32c(w, ndim=3, name=name)
+        e_count, n, k = w.shape
+        if fmt == FMT_F32:
+            stride = lib.little_f32_packed_floats(n, k)
+            buf = aligned_empty((e_count, stride), np.float32)
+            for e in range(e_count):
+                lib.little_f32_pack_mt(ptr(w[e]), n, k, ptr(buf[e]), 1)
+            out[name] = buf
+            out[name + "_s"] = None
+        elif fmt == FMT_Q8:
+            kp = lib.little_q8_kp(k)
+            buf = aligned_empty((e_count, n * kp), np.int8)
+            sbuf = aligned_empty((e_count, n * (kp // Q8_BLOCK)), np.uint16)
+            for e in range(e_count):
+                lib.little_q8_quantize(
+                    ptr(w[e]), n, k, int(pow2_scale), ptr(buf[e]), ptr(sbuf[e])
+                )
+            out[name] = buf
+            out[name + "_s"] = sbuf
+        else:
+            kp = lib.little_t2_kp(k)
+            nb = kp // T2_BLOCK
+            buf = aligned_empty((e_count, n * (kp // 4)), np.uint8)
+            sbuf = aligned_empty((e_count, n * nb), np.uint16)
+            tern = np.empty((n, k), dtype=np.int8)
+            for e in range(e_count):
+                lib.little_t2_quantize(ptr(w[e]), n, k, ptr(tern), ptr(sbuf[e]))
+                lib.little_t2_pack(ptr(tern), n, k, ptr(buf[e]))
+            out[name] = buf
+            out[name + "_s"] = sbuf
     return out
 
 
 def moe_grouped(packed: dict, x: np.ndarray, idx: np.ndarray,
                 gate_w: np.ndarray | None, f: int, threads: int = 1) -> np.ndarray:
-    x = _f32c(x)
+    x = _f32c(x, ndim=2, name="x")
     t, h = x.shape
     idx = np.ascontiguousarray(idx, dtype=np.int32)
+    if idx.ndim != 2 or idx.shape[0] != t:
+        raise ValueError(f"idx: expected shape ({t}, topk), got {idx.shape}")
     topk = idx.shape[1]
     e = packed["g"].shape[0]
-    gw = None if gate_w is None else _f32c(gate_w)
+    gw = None if gate_w is None else _check_c(gate_w, np.float32, shape=(t, topk), name="gate_w")
     y = np.empty((t, h), dtype=np.float32)
     rc = lib.little_moe_grouped(
         packed["fmt"], ptr(x), t, h, f, e, topk, ptr(idx), ptr(gw),
@@ -385,8 +453,13 @@ def moe_pack_t(w_gate: np.ndarray, w_up: np.ndarray, w_down: np.ndarray,
     """
     out = {"fmt": FMT_F32}
     for name, w in (("gt", w_gate), ("ut", w_up), ("dt", w_down)):
-        w = _f32c(w)
-        out[name] = aligned_copy(np.stack([f32_pack_t(w[e], threads) for e in range(w.shape[0])]))
+        w = _f32c(w, ndim=3, name=name)
+        e_count, k, n = w.shape
+        stride = lib.little_f32_packed_floats(n, k)
+        buf = aligned_empty((e_count, stride), np.float32)
+        for e in range(e_count):
+            lib.little_f32_pack_t(ptr(w[e]), k, n, ptr(buf[e]), threads)
+        out[name] = buf
     return out
 
 
@@ -399,12 +472,14 @@ def moe_grouped_save(packed: dict, x: np.ndarray, idx: np.ndarray,
     """
     if packed["fmt"] != FMT_F32:
         raise ValueError("moe_grouped_save needs f32 packs")
-    x = _f32c(x)
+    x = _f32c(x, ndim=2, name="x")
     t, h = x.shape
     idx = np.ascontiguousarray(idx, dtype=np.int32)
+    if idx.ndim != 2 or idx.shape[0] != t:
+        raise ValueError(f"idx: expected shape ({t}, topk), got {idx.shape}")
     topk = idx.shape[1]
     e = packed["g"].shape[0]
-    gw = _f32c(gate_w)
+    gw = _check_c(gate_w, np.float32, shape=(t, topk), name="gate_w")
     slots = t * topk
     y = np.empty((t, h), dtype=np.float32)
     saved = {"g": np.empty((slots, f), dtype=np.float32),
@@ -424,21 +499,28 @@ def moe_grouped_bwd(packed_t: dict, x: np.ndarray, idx: np.ndarray,
                     gate_w: np.ndarray, saved: dict, dy: np.ndarray, f: int,
                     threads: int = 1):
     """Returns (dx [T,H], dwg [E,F,H], dwu [E,F,H], dwd [E,H,F], dgate_w [T,topk])."""
-    x = _f32c(x)
-    dy = _f32c(dy)
+    x = _f32c(x, ndim=2, name="x")
     t, h = x.shape
+    dy = _check_c(dy, np.float32, shape=(t, h), name="dy")
     idx = np.ascontiguousarray(idx, dtype=np.int32)
+    if idx.ndim != 2 or idx.shape[0] != t:
+        raise ValueError(f"idx: expected shape ({t}, topk), got {idx.shape}")
     topk = idx.shape[1]
     e = packed_t["gt"].shape[0]
-    gw = _f32c(gate_w)
+    gw = _check_c(gate_w, np.float32, shape=(t, topk), name="gate_w")
+    slots = t * topk
+    slot2pos = _check_c(saved["slot2pos"], np.int32, shape=(slots,), name="saved['slot2pos']")
+    sg = _check_c(saved["g"], np.float32, shape=(slots, f), name="saved['g']")
+    su = _check_c(saved["u"], np.float32, shape=(slots, f), name="saved['u']")
+    syb = _check_c(saved["yb"], np.float32, shape=(slots, h), name="saved['yb']")
     dx = np.empty((t, h), dtype=np.float32)
     dwg = np.empty((e, f, h), dtype=np.float32)
     dwu = np.empty((e, f, h), dtype=np.float32)
     dwd = np.empty((e, h, f), dtype=np.float32)
     dgw = np.empty((t, topk), dtype=np.float32)
     rc = lib.little_moe_grouped_bwd(
-        ptr(x), t, h, f, e, topk, ptr(idx), ptr(gw), ptr(saved["slot2pos"]),
-        ptr(saved["g"]), ptr(saved["u"]), ptr(saved["yb"]),
+        ptr(x), t, h, f, e, topk, ptr(idx), ptr(gw), ptr(slot2pos),
+        ptr(sg), ptr(su), ptr(syb),
         ptr(packed_t["gt"]), ptr(packed_t["ut"]), ptr(packed_t["dt"]), ptr(dy),
         ptr(dx), ptr(dwg), ptr(dwu), ptr(dwd), ptr(dgw), threads)
     _check(rc, "moe_grouped_bwd")
