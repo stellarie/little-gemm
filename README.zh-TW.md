@@ -4,7 +4,7 @@
 
 **為小型語言模型打造的小巧又快速的 CPU 矩陣核心~**
 
-[English](README.md) · [简体中文](README.zh-CN.md) · 繁體中文
+[English](README.md) · [简体中文](README.zh-CN.md) · 繁體中文 · [日本語](README.ja.md)
 
 `little-gemm` (๑˃ᴗ˂)ﻭ
 

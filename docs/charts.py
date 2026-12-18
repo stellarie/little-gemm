@@ -1,4 +1,4 @@
-"""Render the little-gemm README bench charts (SVG) for en, zh-CN, zh-TW.
+"""Render the little-gemm README bench charts (SVG) for en, zh-CN, zh-TW, ja.
 
 Numbers come from ~/research/little-gemm/bench-baseline.md (2026-10-26).
 """
@@ -51,9 +51,23 @@ T = {
         m1="解碼，M=1，1T", m1p="解碼，M=1，大權重池，1T",
         peak="FMA 峰值", size="尺寸",
     ),
+    "ja": dict(
+        t1="littlest モデル形状での速度（OpenBLAS = 100）",
+        s1="5 つの littlest 行列積の中央値。数値が大きいほど高速。",
+        t2="正方行列積、8 スレッド（GFLOP/s）",
+        s2="パック済み重み。破線：実測 FMA ピーク 791.8 GFLOP/s。",
+        fwd1="学習 fwd, M=2048, 1T", fwd8="学習 fwd, M=2048, 8T",
+        dx8="学習 dX, M=2048, 8T", dw8="学習 dW, 8T", m16="プロンプト, M=16, 1T",
+        m1="デコード, M=1, 1T", m1p="デコード, M=1, 大プール, 1T",
+        peak="FMA ピーク", size="サイズ",
+    ),
 }
-FONTS = {"en": FONT, "zh-CN": FONT,
-         "zh-TW": FONT.replace("CJK SC", "CJK TC")}
+FONTS = {
+    "en": FONT,
+    "zh-CN": FONT,
+    "zh-TW": FONT.replace("CJK SC", "CJK TC"),
+    "ja": "'Yu Gothic UI', 'Meiryo', 'Hiragino Sans', 'Noto Sans JP', sans-serif",
+}
 
 
 def text(x, y, s, size=13, fill=INK, anchor="start", weight="normal"):

@@ -4,7 +4,7 @@
 
 **Small, fast CPU matrix kernels for small language models~**
 
-English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
+English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
 `little-gemm` (๑˃ᴗ˂)ﻭ
 
