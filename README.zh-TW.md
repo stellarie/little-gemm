@@ -2,7 +2,7 @@
 
 # ♡ little-gemm ♡
 
-**為小型語言模型打造的小巧又快速的 CPU 矩陣核心~**
+**為小型語言模型打造的小巧又快速的原生 C11 CPU 矩陣核心~**
 
 [English](README.md) · [简体中文](README.zh-CN.md) · 繁體中文 · [日本語](README.ja.md)
 
@@ -39,12 +39,12 @@ little-gemm 計算 `Y = X·Wᵀ`。在小模型的形狀上，它和 OpenBLAS �
 
 ## 這是什麼？
 
-little-gemm 是一個矩陣核心 C 函式庫，附帶一個小小的 Python 封裝。
+little-gemm 是一個零 Python 相依的原生 C11 AVX2 矩陣核心函式庫。
 
 - **核心。** f32、q8 與 t2 權重格式，一個分組混合專家核心，以及 OpenMP 執行緒。
-- **封裝。** `little_gemm` 套件透過 ctypes 載入函式庫，並接收 numpy 陣列。
+- **建置產物。** 用於 C ABI / FFI 的動態函式庫（`liblittle_gemm.so` 或 `little_gemm.dll`），以及用於零 DLL 原生 C / Rust 連結的靜態函式庫（`liblittle_gemm_static.a`，搭配 `LITTLE_GEMM_STATIC`）。
 
-權重只需封裝一次。之後每次呼叫都會以 numpy 陣列回傳 `Y`。
+權重只需封裝或量化一次。之後每次呼叫都會把 `Y` 寫入你的輸出緩衝區。
 
 | 格式 | 權重 | 縮放 |
 |---|---|---|
@@ -55,90 +55,78 @@ little-gemm 是一個矩陣核心 C 函式庫，附帶一個小小的 Python 封
 ## 環境需求
 
 - 具備 AVX2、FMA 與 F16C 的 x86-64 Linux 或 Windows。
-- CMake，以及支援 OpenMP 5.1 的 GCC 12 或更新版本。Windows 上使用帶 UCRT 的 MinGW-w64 GCC，外加 Ninja。
-- `uv`，Python 3.12。
+- CMake 3.20 或更新版本、Ninja，以及支援 OpenMP 5.1 的 GCC 12 或更新版本。
+- Windows 上使用帶 UCRT 的 MinGW-w64 GCC（只需在建置時把它的 `bin` 目錄放進 `PATH`）。
 
 ## 安裝 (｀ω´)ゞ
 
 ### 1. 建置函式庫
 
 ```bash
-cmake -S . -B build && cmake --build build -j
+cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-你會看到 `[100%] Built target little_gemm`。函式庫檔案是 `build/liblittle_gemm.so`。
+建置會產生 `build/liblittle_gemm.so`（Windows 上是 `build/little_gemm.dll`）以及 `build/liblittle_gemm_static.a`。在 Windows 上，DLL 以靜態方式連結執行階段，只相依於 Windows 系統 DLL。
 
 ### 2. 執行測試
 
 ```bash
-uv run pytest tests -q
+ctest --test-dir build --output-on-failure
 ```
 
-你會看到 `272 passed, 2 skipped`。
-
-### 在 Windows 上建置
-
-只在建置時把 MinGW-w64 的 `bin` 目錄放進 `PATH`。
-
-```bash
-cmake -S . -B build -G Ninja && cmake --build build
-uv run pytest tests -q
-```
-
-函式庫檔案是 `build/little_gemm.dll`。建置以靜態方式連結執行階段，所以這個 DLL 只相依於 Windows 系統 DLL。
-`PATH` 裡沒有 MinGW 的 `bin` 目錄時，Python 也能載入它。
+你會看到 `100% tests passed out of 1`。`tests/test_little_gemm.c` 中的原生 C 測試套件會執行 22 項檢查，涵蓋 f32、q8、t2、MoE、邊界條件與多執行緒一致性。
 
 ## API
 
+引入 `include/little_gemm.h`。連結 `liblittle_gemm_static.a` 時請定義 `LITTLE_GEMM_STATIC`。
+
 | 函式 | 作用 |
 |---|---|
-| `f32_pack(w)` | 把 float32 權重 `[N, K]` 封裝成面板 |
-| `f32_gemm(x, packed, n, threads)` | 用封裝的權重計算 `x · wᵀ` |
-| `q8_quantize(w)` | 回傳 int8 編碼與 fp16 縮放 |
-| `q8_gemm(x, wq, ws, k, threads, deq)` | q8 矩陣乘；`deq=True` 先反量化，再走 f32 |
-| `t2_quantize(w)`, `t2_pack(tern)` | 三值編碼，然後做 2 位元封裝 |
-| `t2_gemm(x, packed, ws, k, threads, deq)` | t2 矩陣乘 |
-| `moe_pack(...)`, `moe_grouped(...)` | 混合專家的分組專家 FFN |
+| `little_f32_packed_floats`、`little_f32_pack`、`little_f32_pack_mt` | 計算大小並把 float32 權重 `[N, K]` 封裝成面板 |
+| `little_f32_gemm`、`little_f32_gemv` | 用封裝的 float32 權重計算 `X · Wᵀ` |
+| `little_q8_quantize` | 把 float32 權重量化為 int8 編碼與 fp16 縮放 |
+| `little_q8_gemm`、`little_q8_gemm_deq` | q8 矩陣乘；`_deq` 先反量化，再走 f32 |
+| `little_t2_quantize`、`little_t2_pack` | 三值編碼，然後做 2 位元封裝 |
+| `little_t2_gemm`、`little_t2_gemm_deq` | t2 矩陣乘；`_deq` 先反量化，再走 f32 |
+| `little_moe_grouped`、`little_moe_grouped_save`、`little_moe_grouped_bwd` | 混合專家的分組專家 FFN 前向與反向 |
 
-一次完整往返。在儲存庫根目錄以 `PYTHONPATH=python` 執行：
+一次 C 語言完整往返：
 
-```python
-import numpy as np
-import little_gemm as lg
+```c
+#include <stdlib.h>
+#include "little_gemm.h"
 
-rng = np.random.default_rng(0)
-x = rng.standard_normal((4, 256), dtype=np.float32)
-w = rng.standard_normal((1024, 256), dtype=np.float32)
+int run_example(const float *x, const float *w, float *y,
+                int64_t m, int64_t n, int64_t k) {
+    int64_t nfloats = little_f32_packed_floats(n, k);
+    float *wp = (float *)malloc((size_t)nfloats * sizeof(float));
+    if (!wp) return -2;
 
-packed = lg.f32_pack(w)
-y = lg.f32_gemm(x, packed, n=1024, threads=8)
-print(y.shape, np.abs(y - x @ w.T).max())   # (4, 1024) 0.0
-
-wq, ws = lg.q8_quantize(w)
-y8 = lg.q8_gemm(x, wq, ws, k=256)
-print(np.abs(y8 - x @ w.T).max() / np.abs(x @ w.T).max())   # 0.00915...
+    little_f32_pack_mt(w, n, k, wp, 4);
+    int rc = little_f32_gemm(x, m, wp, n, k, y, 4);
+    free(wp);
+    return rc;
+}
 ```
-
-載入函式庫之前，套件會讀取 `/proc/cpuinfo` 的 `flags` 行。缺少旗標時，它會拋出 `ImportError` 並列出每個缺少的旗標。
-在 Windows 上，它透過 `IsProcessorFeaturePresent` 查詢 AVX2，缺少 AVX2 時會拋出 `ImportError`。
 
 ## 設定
 
 | 設定 | 位置 | 預設值 |
 |---|---|---|
-| `LITTLE_GEMM_LIB` | 環境變數 | `build/liblittle_gemm.so`，Windows 上是 `build/little_gemm.dll` |
-| `threads` | 每次呼叫 | `1` |
+| `LITTLE_GEMM_BUILD_TESTS` | CMake 選項 | `ON` |
+| `LITTLE_GEMM_BUILD_BENCH` | CMake 選項 | `ON` |
+| `LITTLE_GEMM_STATIC` | 編譯巨集定義 | 由 `little_gemm_static` 設定 |
+| `threads` | 每次呼叫 | 由呼叫端傳入（`1` 會略過 OpenMP） |
 
 ## 開發
 
-重新執行效能測試。torch 與 OpenBLAS 兩列需要 `bench` 群組：
+執行原生 C 效能測試套件（`bench/bench_little_gemm.c`）：
 
 ```bash
-uv run --group bench python bench/shapes.py --only littlest
-uv run --group bench python bench/square.py
+./build/little_gemm_bench
 ```
 
-用 `python docs/charts.py docs` 重新產生圖表，然後對每個 SVG 執行 `rsvg-convert -z 2`。
+在 Windows 上執行 `.\build\little_gemm_bench.exe`。
 
 ## 授權
 

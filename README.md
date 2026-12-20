@@ -2,7 +2,7 @@
 
 # ♡ little-gemm ♡
 
-**Small, fast CPU matrix kernels for small language models~**
+**Small, fast native C11 CPU matrix kernels for small language models~**
 
 English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
@@ -39,12 +39,12 @@ Machine: Ryzen 7 5700G (Zen 3, 8 cores), DDR4 dual channel, performance governor
 
 ## What is this?
 
-little-gemm is a C library of matrix kernels with a small Python wrapper.
+little-gemm is a zero-Python, native C11 library of AVX2 matrix kernels.
 
 - **Kernels.** f32, q8, and t2 weight formats, a grouped mixture-of-experts kernel, and OpenMP threads.
-- **Wrapper.** The `little_gemm` package loads the library through ctypes and takes numpy arrays.
+- **Targets.** A shared library (`liblittle_gemm.so` or `little_gemm.dll`) for C ABI / FFI, and a static library (`liblittle_gemm_static.a` with `LITTLE_GEMM_STATIC`) for zero-DLL C and Rust linking.
 
-You pack a weight once. Then each call returns `Y` as a numpy array.
+You pack or quantize a weight once. Then each call writes `Y` into your output buffer.
 
 | Format | Weights | Scale |
 |---|---|---|
@@ -55,90 +55,78 @@ You pack a weight once. Then each call returns `Y` as a numpy array.
 ## Requirements
 
 - Linux or Windows on x86-64 with AVX2, FMA, and F16C.
-- CMake and GCC 12 or newer with OpenMP 5.1. On Windows, use MinGW-w64 GCC with UCRT, plus Ninja.
-- `uv`, Python 3.12.
+- CMake 3.20 or newer, Ninja, and GCC 12 or newer with OpenMP 5.1.
+- On Windows, use MinGW-w64 GCC with UCRT (put its `bin` directory on `PATH` for the build only).
 
 ## Install (｀ω´)ゞ
 
-### 1. Build the library
+### 1. Build the libraries
 
 ```bash
-cmake -S . -B build && cmake --build build -j
+cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-You see `[100%] Built target little_gemm`. The library is `build/liblittle_gemm.so`.
+You get `build/liblittle_gemm.so` (or `build/little_gemm.dll` on Windows) and `build/liblittle_gemm_static.a`. On Windows, the DLL links the runtime statically and needs only Windows system DLLs.
 
 ### 2. Run the tests
 
 ```bash
-uv run pytest tests -q
+ctest --test-dir build --output-on-failure
 ```
 
-You see `272 passed, 2 skipped`.
-
-### Build on Windows
-
-Put the MinGW-w64 `bin` directory on `PATH` for the build only.
-
-```bash
-cmake -S . -B build -G Ninja && cmake --build build
-uv run pytest tests -q
-```
-
-The library is `build/little_gemm.dll`. The build links the runtime statically, so the DLL needs only Windows system DLLs.
-Python loads it without the MinGW `bin` directory on `PATH`.
+You see `100% tests passed out of 1`. The native C suite in `tests/test_little_gemm.c` runs 22 checks across f32, q8, t2, MoE, edge cases, and thread consistency.
 
 ## API
 
+Include `include/little_gemm.h`. Define `LITTLE_GEMM_STATIC` when linking against `liblittle_gemm_static.a`.
+
 | Function | What it does |
 |---|---|
-| `f32_pack(w)` | Packs a float32 weight `[N, K]` into panels |
-| `f32_gemm(x, packed, n, threads)` | Computes `x · wᵀ` with a packed weight |
-| `q8_quantize(w)` | Returns int8 codes and fp16 scales |
-| `q8_gemm(x, wq, ws, k, threads, deq)` | q8 matmul; `deq=True` dequantizes, then runs f32 |
-| `t2_quantize(w)`, `t2_pack(tern)` | Ternary codes, then the 2-bit packing |
-| `t2_gemm(x, packed, ws, k, threads, deq)` | t2 matmul |
-| `moe_pack(...)`, `moe_grouped(...)` | Grouped expert FFN for mixture-of-experts |
+| `little_f32_packed_floats`, `little_f32_pack`, `little_f32_pack_mt` | Sizes and packs a float32 weight `[N, K]` into panels |
+| `little_f32_gemm`, `little_f32_gemv` | Computes `X · Wᵀ` with packed float32 weights |
+| `little_q8_quantize` | Quantizes float32 weights into int8 codes and fp16 scales |
+| `little_q8_gemm`, `little_q8_gemm_deq` | q8 matmul; `_deq` dequantizes, then runs f32 |
+| `little_t2_quantize`, `little_t2_pack` | Ternary codes, then 2-bit packing |
+| `little_t2_gemm`, `little_t2_gemm_deq` | t2 matmul; `_deq` dequantizes, then runs f32 |
+| `little_moe_grouped`, `little_moe_grouped_save`, `little_moe_grouped_bwd` | Grouped expert FFN forward and backward for mixture-of-experts |
 
-One round trip. Run it from the repository root with `PYTHONPATH=python`:
+One C round trip:
 
-```python
-import numpy as np
-import little_gemm as lg
+```c
+#include <stdlib.h>
+#include "little_gemm.h"
 
-rng = np.random.default_rng(0)
-x = rng.standard_normal((4, 256), dtype=np.float32)
-w = rng.standard_normal((1024, 256), dtype=np.float32)
+int run_example(const float *x, const float *w, float *y,
+                int64_t m, int64_t n, int64_t k) {
+    int64_t nfloats = little_f32_packed_floats(n, k);
+    float *wp = (float *)malloc((size_t)nfloats * sizeof(float));
+    if (!wp) return -2;
 
-packed = lg.f32_pack(w)
-y = lg.f32_gemm(x, packed, n=1024, threads=8)
-print(y.shape, np.abs(y - x @ w.T).max())   # (4, 1024) 0.0
-
-wq, ws = lg.q8_quantize(w)
-y8 = lg.q8_gemm(x, wq, ws, k=256)
-print(np.abs(y8 - x @ w.T).max() / np.abs(x @ w.T).max())   # 0.00915...
+    little_f32_pack_mt(w, n, k, wp, 4);
+    int rc = little_f32_gemm(x, m, wp, n, k, y, 4);
+    free(wp);
+    return rc;
+}
 ```
-
-Before it loads the library, the package reads the `flags` line of `/proc/cpuinfo`. It raises `ImportError` and names each missing flag.
-On Windows it asks `IsProcessorFeaturePresent` for AVX2 and raises `ImportError` when AVX2 is absent.
 
 ## Configuration
 
 | Setting | Where | Default |
 |---|---|---|
-| `LITTLE_GEMM_LIB` | environment | `build/liblittle_gemm.so`, or `build/little_gemm.dll` on Windows |
-| `threads` | each call | `1` |
+| `LITTLE_GEMM_BUILD_TESTS` | CMake option | `ON` |
+| `LITTLE_GEMM_BUILD_BENCH` | CMake option | `ON` |
+| `LITTLE_GEMM_STATIC` | compile definition | set by `little_gemm_static` |
+| `threads` | each call | caller-supplied (`1` skips OpenMP) |
 
 ## Develop
 
-Run the benchmarks again. The torch and OpenBLAS rows need the `bench` group:
+Run the native C benchmark suite (`bench/bench_little_gemm.c`):
 
 ```bash
-uv run --group bench python bench/shapes.py --only littlest
-uv run --group bench python bench/square.py
+./build/little_gemm_bench
 ```
 
-Draw the charts again with `python docs/charts.py docs`, then `rsvg-convert -z 2` on each SVG.
+On Windows, run `.\build\little_gemm_bench.exe`.
 
 ## License
 

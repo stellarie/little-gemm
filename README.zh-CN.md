@@ -2,7 +2,7 @@
 
 # ♡ little-gemm ♡
 
-**为小语言模型打造的小巧又快速的 CPU 矩阵内核~**
+**为小语言模型打造的小巧又快速的原生 C11 CPU 矩阵内核~**
 
 [English](README.md) · 简体中文 · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
@@ -39,12 +39,12 @@ little-gemm 计算 `Y = X·Wᵀ`。在小模型的形状上，它与 OpenBLAS �
 
 ## 这是什么？
 
-little-gemm 是一个矩阵内核 C 库，附带一个小小的 Python 封装。
+little-gemm 是一个零 Python 依赖的原生 C11 AVX2 矩阵内核库。
 
 - **内核。** f32、q8 和 t2 权重格式，一个分组混合专家内核，以及 OpenMP 线程。
-- **封装。** `little_gemm` 包通过 ctypes 加载库，并接收 numpy 数组。
+- **构建产物。** 用于 C ABI / FFI 的动态库（`liblittle_gemm.so` 或 `little_gemm.dll`），以及用于零 DLL 原生 C / Rust 链接的静态库（`liblittle_gemm_static.a`，配合 `LITTLE_GEMM_STATIC`）。
 
-权重只需打包一次。之后每次调用都会以 numpy 数组返回 `Y`。
+权重只需打包或量化一次。之后每次调用都会把 `Y` 写入你的输出缓冲区。
 
 | 格式 | 权重 | 缩放 |
 |---|---|---|
@@ -55,90 +55,78 @@ little-gemm 是一个矩阵内核 C 库，附带一个小小的 Python 封装。
 ## 环境要求
 
 - 带 AVX2、FMA 和 F16C 的 x86-64 Linux 或 Windows。
-- CMake，以及支持 OpenMP 5.1 的 GCC 12 或更新版本。Windows 上使用带 UCRT 的 MinGW-w64 GCC，外加 Ninja。
-- `uv`，Python 3.12。
+- CMake 3.20 或更新版本、Ninja，以及支持 OpenMP 5.1 的 GCC 12 或更新版本。
+- Windows 上使用带 UCRT 的 MinGW-w64 GCC（只需在构建时把它的 `bin` 目录放进 `PATH`）。
 
 ## 安装 (｀ω´)ゞ
 
 ### 1. 构建库
 
 ```bash
-cmake -S . -B build && cmake --build build -j
+cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-你会看到 `[100%] Built target little_gemm`。库文件是 `build/liblittle_gemm.so`。
+构建会生成 `build/liblittle_gemm.so`（Windows 上是 `build/little_gemm.dll`）以及 `build/liblittle_gemm_static.a`。在 Windows 上，DLL 以静态方式链接运行时，只依赖 Windows 系统 DLL。
 
 ### 2. 运行测试
 
 ```bash
-uv run pytest tests -q
+ctest --test-dir build --output-on-failure
 ```
 
-你会看到 `272 passed, 2 skipped`。
-
-### 在 Windows 上构建
-
-只在构建时把 MinGW-w64 的 `bin` 目录放进 `PATH`。
-
-```bash
-cmake -S . -B build -G Ninja && cmake --build build
-uv run pytest tests -q
-```
-
-库文件是 `build/little_gemm.dll`。构建以静态方式链接运行时，所以这个 DLL 只依赖 Windows 系统 DLL。
-`PATH` 里没有 MinGW 的 `bin` 目录时，Python 也能加载它。
+你会看到 `100% tests passed out of 1`。`tests/test_little_gemm.c` 中的原生 C 测试套件会运行 22 项检查，覆盖 f32、q8、t2、MoE、边界条件与多线程一致性。
 
 ## API
 
+包含 `include/little_gemm.h`。链接 `liblittle_gemm_static.a` 时定义 `LITTLE_GEMM_STATIC`。
+
 | 函数 | 作用 |
 |---|---|
-| `f32_pack(w)` | 把 float32 权重 `[N, K]` 打包成面板 |
-| `f32_gemm(x, packed, n, threads)` | 用打包的权重计算 `x · wᵀ` |
-| `q8_quantize(w)` | 返回 int8 编码和 fp16 缩放 |
-| `q8_gemm(x, wq, ws, k, threads, deq)` | q8 矩阵乘；`deq=True` 先反量化，再走 f32 |
-| `t2_quantize(w)`, `t2_pack(tern)` | 三值编码，然后做 2 位打包 |
-| `t2_gemm(x, packed, ws, k, threads, deq)` | t2 矩阵乘 |
-| `moe_pack(...)`, `moe_grouped(...)` | 混合专家的分组专家 FFN |
+| `little_f32_packed_floats`、`little_f32_pack`、`little_f32_pack_mt` | 计算大小并把 float32 权重 `[N, K]` 打包成面板 |
+| `little_f32_gemm`、`little_f32_gemv` | 用打包的 float32 权重计算 `X · Wᵀ` |
+| `little_q8_quantize` | 把 float32 权重量化为 int8 编码和 fp16 缩放 |
+| `little_q8_gemm`、`little_q8_gemm_deq` | q8 矩阵乘；`_deq` 先反量化，再走 f32 |
+| `little_t2_quantize`、`little_t2_pack` | 三值编码，然后做 2 位打包 |
+| `little_t2_gemm`、`little_t2_gemm_deq` | t2 矩阵乘；`_deq` 先反量化，再走 f32 |
+| `little_moe_grouped`、`little_moe_grouped_save`、`little_moe_grouped_bwd` | 混合专家的分组专家 FFN 前向与反向 |
 
-一次完整往返。在仓库根目录用 `PYTHONPATH=python` 运行：
+一次 C 语言完整往返：
 
-```python
-import numpy as np
-import little_gemm as lg
+```c
+#include <stdlib.h>
+#include "little_gemm.h"
 
-rng = np.random.default_rng(0)
-x = rng.standard_normal((4, 256), dtype=np.float32)
-w = rng.standard_normal((1024, 256), dtype=np.float32)
+int run_example(const float *x, const float *w, float *y,
+                int64_t m, int64_t n, int64_t k) {
+    int64_t nfloats = little_f32_packed_floats(n, k);
+    float *wp = (float *)malloc((size_t)nfloats * sizeof(float));
+    if (!wp) return -2;
 
-packed = lg.f32_pack(w)
-y = lg.f32_gemm(x, packed, n=1024, threads=8)
-print(y.shape, np.abs(y - x @ w.T).max())   # (4, 1024) 0.0
-
-wq, ws = lg.q8_quantize(w)
-y8 = lg.q8_gemm(x, wq, ws, k=256)
-print(np.abs(y8 - x @ w.T).max() / np.abs(x @ w.T).max())   # 0.00915...
+    little_f32_pack_mt(w, n, k, wp, 4);
+    int rc = little_f32_gemm(x, m, wp, n, k, y, 4);
+    free(wp);
+    return rc;
+}
 ```
-
-加载库之前，包会读取 `/proc/cpuinfo` 的 `flags` 行。缺少标志时，它抛出 `ImportError` 并列出每个缺少的标志。
-在 Windows 上，它通过 `IsProcessorFeaturePresent` 查询 AVX2，缺少 AVX2 时抛出 `ImportError`。
 
 ## 配置
 
 | 设置 | 位置 | 默认值 |
 |---|---|---|
-| `LITTLE_GEMM_LIB` | 环境变量 | `build/liblittle_gemm.so`，Windows 上是 `build/little_gemm.dll` |
-| `threads` | 每次调用 | `1` |
+| `LITTLE_GEMM_BUILD_TESTS` | CMake 选项 | `ON` |
+| `LITTLE_GEMM_BUILD_BENCH` | CMake 选项 | `ON` |
+| `LITTLE_GEMM_STATIC` | 编译宏定义 | 由 `little_gemm_static` 设置 |
+| `threads` | 每次调用 | 由调用方传入（`1` 会跳过 OpenMP） |
 
 ## 开发
 
-重新运行基准测试。torch 和 OpenBLAS 两行需要 `bench` 组：
+运行原生 C 基准测试套件（`bench/bench_little_gemm.c`）：
 
 ```bash
-uv run --group bench python bench/shapes.py --only littlest
-uv run --group bench python bench/square.py
+./build/little_gemm_bench
 ```
 
-用 `python docs/charts.py docs` 重新生成图表，然后对每个 SVG 运行 `rsvg-convert -z 2`。
+在 Windows 上运行 `.\build\little_gemm_bench.exe`。
 
 ## 许可证
 

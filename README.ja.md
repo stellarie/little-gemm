@@ -2,7 +2,7 @@
 
 # ♡ little-gemm ♡
 
-**小規模言語モデル向けの、小さくて高速な CPU 行列カーネル~**
+**小規模言語モデル向けの、小さくて高速なネイティブ C11 CPU 行列カーネル~**
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · 日本語
 
@@ -39,12 +39,12 @@ little-gemm は `Y = X·Wᵀ` を計算します。小規模モデルの形状�
 
 ## これは何ですか？
 
-little-gemm は、小さな Python ラッパーを備えた C 言語の行列カーネルライブラリです。
+little-gemm は、Python に依存しないネイティブ C11 の AVX2 行列カーネルライブラリです。
 
 - **カーネル。** f32、q8、t2 の重み形式、グループ化された Mixture-of-Experts カーネル、および OpenMP スレッドに対応しています。
-- **ラッパー。** `little_gemm` パッケージが ctypes 経由でライブラリを読み込み、numpy 配列を受け取ります。
+- **ターゲット。** C ABI / FFI 向けの共有ライブラリ（`liblittle_gemm.so` または `little_gemm.dll`）と、DLL 不要のネイティブ C・Rust リンク向け静的ライブラリ（`LITTLE_GEMM_STATIC` 付きの `liblittle_gemm_static.a`）を提供します。
 
-重みは一度だけパックします。その後は呼び出しごとに `Y` が numpy 配列として返されます。
+重みは一度だけパックまたは量子化します。その後は呼び出しごとに結果 `Y` を出力バッファへ書き込みます。
 
 | 形式 | 重み | スケール |
 |---|---|---|
@@ -55,90 +55,78 @@ little-gemm は、小さな Python ラッパーを備えた C 言語の行列カ
 ## 動作要件
 
 - AVX2、FMA、F16C を備えた x86-64 の Linux または Windows。
-- CMake と OpenMP 5.1 対応の GCC 12 以降。Windows では UCRT 対応の MinGW-w64 GCC と Ninja を使用します。
-- `uv`、Python 3.12。
+- CMake 3.20 以降、Ninja、および OpenMP 5.1 対応の GCC 12 以降。
+- Windows では UCRT 対応の MinGW-w64 GCC を使用します（ビルド時のみ `bin` ディレクトリを `PATH` に追加します）。
 
 ## インストール (｀ω´)ゞ
 
 ### 1. ライブラリをビルドする
 
 ```bash
-cmake -S . -B build && cmake --build build -j
+cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-`[100%] Built target little_gemm` と表示されます。ライブラリは `build/liblittle_gemm.so` に生成されます。
+`build/liblittle_gemm.so`（Windows では `build/little_gemm.dll`）と `build/liblittle_gemm_static.a` が生成されます。Windows 版 DLL はランタイムを静的リンクするため、Windows システム DLL のみで動作します。
 
 ### 2. テストを実行する
 
 ```bash
-uv run pytest tests -q
+ctest --test-dir build --output-on-failure
 ```
 
-`272 passed, 2 skipped` と表示されます。
-
-### Windows でのビルド
-
-ビルド時のみ、MinGW-w64 の `bin` ディレクトリを `PATH` に追加します。
-
-```bash
-cmake -S . -B build -G Ninja && cmake --build build
-uv run pytest tests -q
-```
-
-ライブラリは `build/little_gemm.dll` に生成されます。ビルド時にランタイムを静的リンクするため、この DLL が必要とするのは Windows システム DLL のみです。
-MinGW の `bin` ディレクトリが `PATH` にない状態でも、Python から読み込めます。
+`100% tests passed out of 1` と表示されます。`tests/test_little_gemm.c` のネイティブ C テストスイートが、f32、q8、t2、MoE、境界条件、スレッド一貫性の 22 項目を検証します。
 
 ## API
 
+`include/little_gemm.h` をインクルードします。`liblittle_gemm_static.a` とリンクする場合は `LITTLE_GEMM_STATIC` を定義します。
+
 | 関数 | 機能 |
 |---|---|
-| `f32_pack(w)` | float32 の重み `[N, K]` をパネルにパック |
-| `f32_gemm(x, packed, n, threads)` | パック済み重みで `x · wᵀ` を計算 |
-| `q8_quantize(w)` | int8 コードと fp16 スケールを返却 |
-| `q8_gemm(x, wq, ws, k, threads, deq)` | q8 行列積（`deq=True` で逆量子化後に f32 を実行） |
-| `t2_quantize(w)`, `t2_pack(tern)` | 3 値コード化および 2 ビットパック |
-| `t2_gemm(x, packed, ws, k, threads, deq)` | t2 行列積 |
-| `moe_pack(...)`, `moe_grouped(...)` | Mixture-of-Experts 向けのグループ化エキスパート FFN |
+| `little_f32_packed_floats`、`little_f32_pack`、`little_f32_pack_mt` | float32 の重み `[N, K]` のサイズ算出とパネルへのパック |
+| `little_f32_gemm`、`little_f32_gemv` | パック済み float32 重みで `X · Wᵀ` を計算 |
+| `little_q8_quantize` | float32 重みを int8 コードと fp16 スケールへ量子化 |
+| `little_q8_gemm`、`little_q8_gemm_deq` | q8 行列積（`_deq` は逆量子化後に f32 を実行） |
+| `little_t2_quantize`、`little_t2_pack` | 3 値コード化および 2 ビットパック |
+| `little_t2_gemm`、`little_t2_gemm_deq` | t2 行列積（`_deq` は逆量子化後に f32 を実行） |
+| `little_moe_grouped`、`little_moe_grouped_save`、`little_moe_grouped_bwd` | Mixture-of-Experts 向けのグループ化エキスパート FFN（順伝播・逆伝播） |
 
-一連の実行例です。リポジトリのルートから `PYTHONPATH=python` を付けて実行します。
+C 言語での一連の実行例です。
 
-```python
-import numpy as np
-import little_gemm as lg
+```c
+#include <stdlib.h>
+#include "little_gemm.h"
 
-rng = np.random.default_rng(0)
-x = rng.standard_normal((4, 256), dtype=np.float32)
-w = rng.standard_normal((1024, 256), dtype=np.float32)
+int run_example(const float *x, const float *w, float *y,
+                int64_t m, int64_t n, int64_t k) {
+    int64_t nfloats = little_f32_packed_floats(n, k);
+    float *wp = (float *)malloc((size_t)nfloats * sizeof(float));
+    if (!wp) return -2;
 
-packed = lg.f32_pack(w)
-y = lg.f32_gemm(x, packed, n=1024, threads=8)
-print(y.shape, np.abs(y - x @ w.T).max())   # (4, 1024) 0.0
-
-wq, ws = lg.q8_quantize(w)
-y8 = lg.q8_gemm(x, wq, ws, k=256)
-print(np.abs(y8 - x @ w.T).max() / np.abs(x @ w.T).max())   # 0.00915...
+    little_f32_pack_mt(w, n, k, wp, 4);
+    int rc = little_f32_gemm(x, m, wp, n, k, y, 4);
+    free(wp);
+    return rc;
+}
 ```
-
-ライブラリを読み込む前に、パッケージは `/proc/cpuinfo` の `flags` 行を確認します。不足しているフラグがある場合は、`ImportError` を送出して該当するフラグ名を表示します。
-Windows では `IsProcessorFeaturePresent` で AVX2 の有無を確認し、存在しない場合は `ImportError` を送出します。
 
 ## 設定
 
 | 設定 | 指定場所 | デフォルト |
 |---|---|---|
-| `LITTLE_GEMM_LIB` | 環境変数 | `build/liblittle_gemm.so`（Windows では `build/little_gemm.dll`） |
-| `threads` | 各呼び出し | `1` |
+| `LITTLE_GEMM_BUILD_TESTS` | CMake オプション | `ON` |
+| `LITTLE_GEMM_BUILD_BENCH` | CMake オプション | `ON` |
+| `LITTLE_GEMM_STATIC` | コンパイル定義 | `little_gemm_static` が設定 |
+| `threads` | 各呼び出し | 呼び出し側が指定（`1` で OpenMP を省略） |
 
 ## 開発
 
-ベンチマークを再実行します。torch と OpenBLAS の行には `bench` グループが必要です。
+ネイティブ C ベンチマークスイート（`bench/bench_little_gemm.c`）を実行します。
 
 ```bash
-uv run --group bench python bench/shapes.py --only littlest
-uv run --group bench python bench/square.py
+./build/little_gemm_bench
 ```
 
-グラフを再描画するには `python docs/charts.py docs` を実行し、続いて各 SVG に対して `rsvg-convert -z 2` を実行します。
+Windows では `.\build\little_gemm_bench.exe` を実行します。
 
 ## ライセンス
 
