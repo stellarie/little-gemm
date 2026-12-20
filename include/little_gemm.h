@@ -17,7 +17,9 @@
 
 #include <stdint.h>
 
-#ifdef _WIN32
+#ifdef LITTLE_GEMM_STATIC
+#  define LITTLE_API
+#elif defined(_WIN32)
 #  ifdef LITTLE_GEMM_BUILD
 #    define LITTLE_API __declspec(dllexport)
 #  else
